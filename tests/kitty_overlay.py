@@ -82,6 +82,7 @@ def overlay_test(env, home, repo, worktree):
         wait_for(lambda: len(windows()) == 2 and active_tab()["windows"][0]["id"] == second)
         overlay = launch("open", second)
         wait_for(lambda: "PANES" in display() and "Live" in display() and "SCREEN" in display())
+        assert "2 total" in display()
         for i in range(6):
             remote("send-key", "--match", f"id:{overlay}", "ctrl+r", "j" if i % 2 == 0 else "k")
             expected = "2 / 2" if i % 2 == 0 else "1 / 2"

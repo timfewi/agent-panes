@@ -338,6 +338,49 @@ def test_bindings(env, mux, repo):
     print("ok  tmux shortcuts, jump, cycle and repository window")
 
 
+def test_focus_identity(env, home, worktree, mux):
+    with terminal(env, "tmux", "attach-session", "-t", "test") as client:
+        client.until(b"claude")
+        client.send(b"\x02a")
+        client.until(b"AGENTS")
+        client.send(b"j")
+        client.until(b"Clean working tree")
+        before = mux("display-message", "-t", "%1", "-p", "#{pane_pid}")
+        mux("send-keys", "-t", "%1", "claude --noprofile --norc", "Enter")
+        for _ in range(50):
+            if mux("display-message", "-t", "%1", "-p", "#{pane_current_command}") == "claude":
+                break
+            time.sleep(.01)
+        else:
+            raise AssertionError("Foreground command did not change")
+        assert mux("display-message", "-t", "%1", "-p", "#{pane_pid}") == before
+        client.send(b"\r")
+        client.until(b"Target unavailable")
+        client.send(b"q")
+        client.until(b"claude")
+        print("ok  replaced process never focused")
+        mux("new-session", "-d", "-s", "second-session", "-c", worktree,
+            home / "bin/codex", "--noprofile", "--norc")
+        for _ in range(50):
+            if mux("display-message", "-t", "second-session:", "-p", "#{pane_current_command}") == "codex":
+                break
+            time.sleep(.01)
+        else:
+            raise AssertionError("Second session did not start")
+        client.send(b"\x02a")
+        client.until(b"AGENTS")
+        client.send(b"/second-session\r")
+        client.until(b"codex")
+        for _ in range(50):
+            if mux("list-clients", "-F", "#{client_session}") == "second-session":
+                break
+            time.sleep(.01)
+        assert mux("list-clients", "-F", "#{client_session}") == "second-session"
+        print("ok  cross-session search and jump")
+        client.send(b"\x02d")
+        client.process.wait(timeout=3)
+
+
 if __name__ == "__main__":
     with fixture() as data:
         env, home, repo, worktree = data
@@ -348,3 +391,6 @@ if __name__ == "__main__":
             test_refresh(env, home, worktree)
             test_cancel_git(env, home, repo)
             test_bindings(env, mux, repo)
+    with fixture() as data, server(*data) as mux:
+        env, home, _, worktree = data
+        test_focus_identity(env, home, worktree, mux)

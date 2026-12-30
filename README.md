@@ -140,8 +140,9 @@ separately. A new session picks up changes to the root variable.
 | Esc, `q`, Ctrl+C | Cancel search with Esc or close the picker |
 
 The directory and repository columns have priority on narrow screens.
-The selected directory appears again above the preview. At heights below
-16 rows the list takes the full view.
+A path such as `./src` is relative to the displayed checkout. A leading
+ellipsis means earlier folders were omitted. The selected directory appears
+again above the preview. At heights below 16 rows the list takes the full view.
 
 ## Commands and data
 

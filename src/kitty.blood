@@ -55,6 +55,10 @@ priv fn kitty_rows(text: str, cfg: Config) -> Roster fails { std.json.Bad } {
             let windows = tab.field("windows")?
             loop {
                 let .Some(w) = windows.next_elem()? else { break }
+                // During the initial listing, the overlay's foreground command
+                // can be the short-lived kitten process making the request.
+                if cfg.overlay && w.bool_or("is_self", false)? { continue }
+                if (kitty_command(w) ?? "") == "agent-panes" { continue }
                 let .Ok(a) = try kitty_row(w, os_id, tab_id, cfg) else { continue }
                 if a.target.pid == 0 || a.name == "agent-panes" { continue }
                 if a.target.id == cfg.here || (cfg.here.is_empty() && (w.bool_or("is_self", false)? || a.active)) {
@@ -87,6 +91,16 @@ test "Kitty uses a foreground agent and keeps arguments out of its data model" {
     assert rows[0].name == "codex" && rows[0].cwd == "/code/site"
     assert rows[0].target.pid == 42 && rows[0].foreground_pid == 43
     assert !std.json.encode(rows).contains("private")
+}
+
+test "the Kitty picker stays out of the roster while its helper is running" {
+    let text = r#"[{"id":2,"tabs":[{"id":6,"windows":[
+        {"id":22,"pid":10,"cmdline":["sh"]},
+        {"id":23,"pid":11,"is_self":true,"cmdline":["picker"],"foreground_processes":[{"pid":13,"cmdline":["kitten"]}]},
+        {"id":24,"pid":12,"cmdline":["/bin/agent-panes"],"foreground_processes":[{"pid":14,"cmdline":["kitten"]}]}
+    ]}]}]"#
+    let rows = kitty_rows(text, Config { mode: "open", overlay: true })?.rows
+    assert rows.len() == 1 && rows[0].target.id == "22"
 }
 
 // kitten may talk to Kitty through /dev/tty. A child in a new background

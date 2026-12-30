@@ -40,7 +40,7 @@ priv fn layout(cfg: Config, roster: Roster) -> Layout {
         tree: if tree > 0 && n >= 85 { std.num.min(std.num.max(tree, 10), std.num.min(19, n / 8)) } else { 0 },
         branch: if branch > 0 && (n >= 70 || repo_mode) { std.num.min(std.num.max(branch, 10), std.num.min(24, n / 7)) } else { 0 },
         space: if !repo_mode && n >= 110 { std.num.min(space, std.num.min(18, n / 9)) } else { 0 },
-        index: if !repo_mode && n >= 76 { 7 } else { 0 },
+        index: if !repo_mode && n >= 86 { 7 } else { 0 },
         id: if !repo_mode && n >= 48 { 6 } else { 0 },
     }
     let used = l.marker + l.state + l.age + l.name + l.tree + l.branch + l.space + l.index + l.id
@@ -112,6 +112,31 @@ priv fn headings(cfg: Config, sizes: Layout) -> str {
     l.value
 }
 
+// Prefer whole directory names. When the checkout is already visible in
+// REPO, a short ./subdir conveys more than a cut through the project name.
+priv fn directory_cell(cfg: Config, a: Agent, size: u64) -> str {
+    if size < 2 { return "" }
+    let width = size - 1
+    let full = short_path(a.cwd, cfg.home)
+    if std.text.str_width(full) <= width { return full }
+    let dots = icon(cfg, "…", "...")
+    if below(a.cwd, cfg.root) && a.cwd != cfg.root {
+        let path = clean(a.cwd[cfg.root.len()..])
+        let relative = "$dots$path"
+        if std.text.str_width(relative) <= width { return relative }
+    }
+    let root = a.place.root
+    if !a.place.repo.is_empty() && below(a.cwd, root) && a.cwd != root {
+        let relative = ".${clean(a.cwd[root.len()..])}"
+        if std.text.str_width(relative) <= width { return relative }
+    }
+    let n = std.text.str_width(dots)
+    if n + 2 >= width { return suffix(full, width) }
+    let tail = suffix(full, width - n)
+    let slash = tail.find("/") ?? 0
+    "$dots${tail[slash..]}"
+}
+
 priv fn agent_row(cfg: Config, a: Agent, sizes: Layout, here: Agent, focused: bool, now: u64) -> str {
     let l = line(cfg)
     let t = a.target
@@ -139,7 +164,7 @@ priv fn agent_row(cfg: Config, a: Agent, sizes: Layout, here: Agent, focused: bo
     let dash = icon(cfg, "—", "-")
     let dir = if a.cwd.is_empty() {
         if a.registration.is_empty() { dash.clone() } else { "${a.team}  ${a.task}" }
-    } else { short_path(a.cwd, cfg.home) }
+    } else { directory_cell(cfg, a, sizes.dir) }
     field_col(mut l, if p.repo.is_empty() { dash } else { p.repo }, sizes.repo, if same { "1;33" } else { "1;36" })
     field_col(mut l, dir, sizes.dir, "34")
     field_col(mut l, p.tree, sizes.tree, "32")
@@ -161,5 +186,17 @@ test "responsive rows never exceed the popup at narrow or wide sizes" {
         let row = agent_row(cfg, a, sizes, a, true, 0)
         assert std.text.str_width(row) <= n
         if n >= 80 { assert row.contains("site") && row.contains("claude") }
+    }
+}
+
+test "narrow rows keep the repository name and final directory recognisable" {
+    for width in [64u64, 80, 100, 120, 140] {
+        let cfg = Config { home: "/home/demo", root: "/home/demo/code", width, color: false, ascii: true }
+        let roster = demo_roster(cfg, 5000)
+        let sizes = layout(cfg, roster)
+        let row = agent_row(cfg, roster.rows[1], sizes, roster.here, true, 5000)
+        assert row.contains("agent-panes") && row.contains("/src")
+        assert std.text.str_width(row) <= width
+        assert agent_row(cfg, roster.rows[3], sizes, roster.here, false, 5000).contains("/page")
     }
 }

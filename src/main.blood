@@ -117,8 +117,8 @@ priv fn start() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Ra
     if cfg.here.is_empty() {
         cfg.here = if cfg.backend == "kitty" { env("KITTY_WINDOW_ID") } else { env("TMUX_PANE") }
     }
-    cfg.root = std.sys.Fs.resolve(cfg.root) ?? ""
-    if cfg.demo { cfg.home = "/home/demo" }
+    if cfg.demo { cfg.home = "/home/demo"; cfg.root = "/home/demo/code" }
+    else { cfg.root = std.sys.Fs.resolve(cfg.root) ?? "" }
     let roster = if cfg.demo { demo_roster(cfg, wall()) } else { discover(cfg) }
     if cfg.mode == "repos" && !cfg.demo && (cfg.once || cfg.json) {
         let here = roster.here.clone()

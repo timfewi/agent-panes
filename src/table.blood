@@ -1,0 +1,165 @@
+namespace panes
+
+priv struct Layout {
+    marker: u64,
+    state: u64,
+    age: u64,
+    name: u64,
+    repo: u64,
+    dir: u64,
+    tree: u64,
+    branch: u64,
+    space: u64,
+    index: u64,
+    id: u64,
+}
+
+// Hide optional fields before squeezing the two primary location columns.
+// Use the entire roster for sizing so typing a query does not move columns.
+priv fn layout(cfg: Config, roster: Roster) -> Layout {
+    let n = line(cfg).room
+    let tree = 0u64
+    let branch = 0u64
+    let space = 11u64
+    let longest = 8u64
+    let name = 8u64
+    for a in roster.rows {
+        if !a.place.tree.is_empty() { tree = std.num.max(tree, std.text.str_width(a.place.tree) + 2) }
+        if !a.place.branch.is_empty() { branch = std.num.max(branch, std.text.str_width(a.place.branch) + 2) }
+        space = std.num.max(space, std.text.str_width(a.target.workspace) + 2)
+        longest = std.num.max(longest, std.text.str_width(a.place.repo) + 2)
+        name = std.num.max(name, std.text.str_width(a.name) + 2)
+    }
+    let repo_mode = cfg.mode == "repos"
+    let l = Layout {
+        marker: if n >= 105 && !repo_mode { 9 } else { 3 },
+        state: if repo_mode { 10 } else if n < 54 { 2 } else { 11 },
+        age: if !repo_mode && n >= 70 { 7 } else { 0 },
+        name: if repo_mode { 15 } else { std.num.min(name, if n < 88 { 9 } else { 16 }) },
+        repo: 0, dir: 0,
+        tree: if tree > 0 && n >= 85 { std.num.min(std.num.max(tree, 10), std.num.min(19, n / 8)) } else { 0 },
+        branch: if branch > 0 && (n >= 70 || repo_mode) { std.num.min(std.num.max(branch, 10), std.num.min(24, n / 7)) } else { 0 },
+        space: if !repo_mode && n >= 110 { std.num.min(space, std.num.min(18, n / 9)) } else { 0 },
+        index: if !repo_mode && n >= 76 { 7 } else { 0 },
+        id: if !repo_mode && n >= 48 { 6 } else { 0 },
+    }
+    let used = l.marker + l.state + l.age + l.name + l.tree + l.branch + l.space + l.index + l.id
+    let free = if n > used { n - used } else { 0 }
+    l.repo = std.num.min(std.num.min(longest, 32), free / 2)
+    l.dir = free - l.repo
+    l
+}
+
+priv fn title(cfg: Config, roster: Roster) -> str {
+    let l = line(cfg)
+    let name = match cfg.mode { "open" => "PANES", "repos" => "REPOSITORIES", _ => "AGENTS" }
+    let glyph = if cfg.mode == "repos" { icon(cfg, "", "#") } else { icon(cfg, "", ">") }
+    ink(mut l, "$glyph  $name    ${roster.rows.len()} total", "1;36")
+    if cfg.mode != "repos" {
+        for state in ["RUNNING", "RECENT", "IDLE", "INPUT"] {
+            let count = 0u64
+            for a in roster.rows { if a.state == state { count = count + 1 } }
+            let word = std.text.lower(state)
+            let metric = "    $count $word"
+            if l.room >= metric.len() { ink(mut l, metric, "1;36") }
+        }
+    }
+    if !roster.source.is_empty() && l.room >= 9 + std.text.str_width(roster.source) {
+        let bar = icon(cfg, "│", "|")
+        ink(mut l, "    $bar    ${roster.source}", "1;36")
+    }
+    l.value
+}
+
+priv fn commands(cfg: Config, v: View) -> str {
+    let l = line(cfg)
+    if v.typing {
+        let marker = icon(cfg, "", "/")
+        let cursor = icon(cfg, "▏", "_")
+        let size = if l.room > 5 { l.room - 5 } else { 1 }
+        ink(mut l, "$marker  ${suffix(v.search, size)}$cursor", "1;34")
+    } else {
+        let keys = match cfg.mode {
+            "repos" => "j/k Move   / Search   Enter Shell   l Lazygit   p Diff   q Close   Ctrl-R Refresh",
+            "open" => "j/k Move   / Search   Enter Jump   Tab Input   Ctrl-W Window   p Preview   q Close",
+            _ => "j/k Move   / Search   Enter Jump   p Diff   d Details   q Close   Ctrl-R Refresh",
+        }
+        let compact = "j/k Move  / Find  Enter Open  p View  q Close"
+        ink(mut l, if l.room < keys.len() { compact } else { keys }, "1;34")
+    }
+    l.value
+}
+
+priv fn field_col(mut l: Line, s: str, width: u64, style: str) {
+    if width == 0 { return }
+    col(mut l, s, width - 1, style)
+    ink(mut l, " ", "")
+}
+
+priv fn headings(cfg: Config, sizes: Layout) -> str {
+    let l = line(cfg)
+    col(mut l, "", sizes.marker, "")
+    col(mut l, if cfg.mode == "repos" { "STATUS" } else if sizes.state < 3 { "" } else { "  STATUS" }, sizes.state, "36")
+    col(mut l, "AGE", sizes.age, "36")
+    col(mut l, if cfg.mode == "repos" { "IDX/EDIT/NEW/!" } else { "AGENT" }, sizes.name, "36")
+    col(mut l, icon(cfg, " REPO", "REPO"), sizes.repo, "36")
+    col(mut l, icon(cfg, " DIRECTORY", "DIRECTORY"), sizes.dir, "36")
+    col(mut l, "WORKTREE", sizes.tree, "36")
+    col(mut l, icon(cfg, " BRANCH", "BRANCH"), sizes.branch, "36")
+    col(mut l, "WORKSPACE", sizes.space, "36")
+    col(mut l, if cfg.backend == "kitty" { "TAB.ID" } else { "PANE" }, sizes.index, "36")
+    col(mut l, "ID", sizes.id, "36")
+    l.value
+}
+
+priv fn agent_row(cfg: Config, a: Agent, sizes: Layout, here: Agent, focused: bool, now: u64) -> str {
+    let l = line(cfg)
+    let t = a.target
+    let p = a.place
+    let mine = if cfg.mode == "repos" { a.cwd == here.place.root }
+               else { !t.id.is_empty() && here.target.id == t.id }
+    let same = !p.root.is_empty() && p.root == here.place.root
+    if focused && l.color {
+        l.value.push("\x1b[30;46m")
+        l.highlight = true
+    }
+    let pointer = if focused { icon(cfg, "", ">") } else { " " }
+    ink(mut l, pointer, "36")
+    let marker = if mine { if sizes.marker > 3 { " HERE " } else { "*" } } else { "" }
+    col(mut l, marker, sizes.marker - 1, if mine { "1;33" } else { "" })
+    let color = state_color(a.state)
+    if cfg.mode == "repos" { col(mut l, a.state, sizes.state, color) }
+    else if sizes.state > 0 {
+        let glyph = state_icon(cfg, a.state)
+        let state = if sizes.state > 2 { "$glyph ${a.state}" } else { glyph.clone() }
+        col(mut l, state, sizes.state, color)
+    }
+    field_col(mut l, if cfg.ascii && a.stamp == 0 { "-" } else { age(now, a.stamp) }, sizes.age, color)
+    field_col(mut l, if cfg.mode == "repos" { a.counts } else { a.name }, sizes.name, color)
+    let dash = icon(cfg, "—", "-")
+    let dir = if a.cwd.is_empty() {
+        if a.registration.is_empty() { dash.clone() } else { "${a.team}  ${a.task}" }
+    } else { short_path(a.cwd, cfg.home) }
+    field_col(mut l, if p.repo.is_empty() { dash } else { p.repo }, sizes.repo, if same { "1;33" } else { "1;36" })
+    field_col(mut l, dir, sizes.dir, "34")
+    field_col(mut l, p.tree, sizes.tree, "32")
+    field_col(mut l, p.branch, sizes.branch, "35")
+    field_col(mut l, if t.id.is_empty() { "Detached" } else { t.workspace }, sizes.space, color)
+    field_col(mut l, t.index, sizes.index, color)
+    col(mut l, t.id, sizes.id, color)
+    if l.highlight { l.value.push("\x1b[0m") }
+    l.value
+}
+
+test "responsive rows never exceed the popup at narrow or wide sizes" {
+    let a = Agent { name: "claude", state: "RUNNING", cwd: "/tmp/界/site",
+        place: Place { repo: "site", tree: "task", branch: "feature/resize" } }
+    let roster = Roster { rows: [a.clone()] }
+    for n in [24u64, 48, 60, 80, 100, 120, 200] {
+        let cfg = Config { width: n, color: false }
+        let sizes = layout(cfg, roster)
+        let row = agent_row(cfg, a, sizes, a, true, 0)
+        assert std.text.str_width(row) <= n
+        if n >= 80 { assert row.contains("site") && row.contains("claude") }
+    }
+}

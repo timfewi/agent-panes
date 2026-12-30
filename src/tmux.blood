@@ -1,0 +1,128 @@
+namespace panes
+
+priv fn id_ok(value: str, prefix: str) -> bool {
+    value.starts_with(prefix) && decimal(value[prefix.len()..])
+}
+
+// Keep arbitrary path bytes, tabs and linefeeds distinct from record boundaries.
+// Request titles only in the all-pane and opt-in notification views.
+priv fn tmux_format(mark: str, titles: bool) -> str {
+    let fields: Vec<str> = [
+        "#{session_id}", "#{window_id}", "#I.#P", "#{pane_id}", "#{pane_pid}",
+        "#{pane_current_command}", "#{?session_grouped,#{session_group},#{session_name}}",
+        "#{pane_current_path}", "#{window_active}#{pane_active}",
+        if titles { "#{pane_title}" } else { "" },
+        if titles { "#{@agent_seen}" } else { "" },
+    ]
+    let format = std.text.join(fields, "${mark}f")
+    "${format}${mark}r"
+}
+
+priv fn tmux_rows(text: str, mark: str, cfg: Config) -> Roster {
+    let all = cfg.mode != "open" && cfg.mode != "status" && cfg.mode != "rows" && cfg.mode != "window"
+    let roster = Roster { source: "tmux" }
+    let ids = Map.new<str, u64>()
+    for record in text.split("${mark}r") {
+        let line = std.text.strip_prefix(record, "\n") ?? record.clone()
+        let f = line.split("${mark}f")
+        if f.len() != 11 || !id_ok(f[0], "$$") || !id_ok(f[1], "@")
+            || !id_ok(f[3], "%") || !decimal(f[4]) { continue }
+        if !all && !cfg.session.is_empty() && f[0] != cfg.session { continue }
+        let t = Target {
+            id: f[3].clone(), pid: number(f[4]), session: f[0].clone(),
+            window: f[1].clone(), index: clean(f[2]), workspace: clean(f[6]),
+        }
+        let a = Agent {
+            name: clean(f[5]), target: t.clone(), cwd: f[7].clone(),
+            title: clean(f[9]), seen: f[10].clone(), active: f[8] == "11",
+        }
+        if (!cfg.here.is_empty() && t.id == cfg.here && (cfg.session.is_empty() || cfg.session == t.session))
+            || (cfg.here.is_empty() && f[8] == "11" && (cfg.session == t.session || roster.here.target.id.is_empty())) {
+            roster.here = a.clone()
+        }
+        // Linked tmux sessions expose the same pane multiple times.
+        if ids.lookup(t.id) is .Some(i) {
+            if t.session == cfg.session { roster.rows[i] = move a }
+        } else {
+            ids.insert(t.id.clone(), roster.rows.len())
+            roster.rows.push(move a)
+        }
+    }
+    roster
+}
+
+priv fn tmux_snapshot(cfg: Config) -> Roster needs { std.sys.Random, std.sys.Process, Cancellation, std.sys.Clock } {
+    let nonce = std.sys.Random.bytes(16) ?? []
+    if nonce.is_empty() { return Roster { notice: "Random source unavailable" } }
+    let mark = std.enc.hex_str(nonce)
+    let titles = matches(["open", "status", "rows", "window"], cfg.mode)
+    let args: Vec<str> = ["list-panes", "-a", "-F", tmux_format(mark, titles)]
+    let result = run("tmux", move args, 1200, 4194304)
+    if result.code != 0 { return Roster { notice: "Cannot list tmux panes. Start tmux or select --backend kitty." } }
+    tmux_rows(result.text, mark, cfg)
+}
+
+// One capture request for the entire status pass. Use a fresh delimiter
+// and real pane IDs so a disappearing pane cannot shift later results.
+priv fn decode_screens(raw: str, tag: str) -> Map<str, str> {
+    let bodies = Map.new<str, str>()
+    for record in raw.split(tag) {
+        let .Ok(pair) = try std.text.split_once(record, "\n") else { continue }
+        if id_ok(pair.before, "%") { bodies.insert(pair.before.clone(), pair.after.clone()) }
+    }
+    bodies
+}
+
+priv fn tmux_screens(rows: Vec<Agent>) -> Map<str, str> needs { std.sys.Random, std.sys.Process, Cancellation, std.sys.Clock } {
+    let nonce = std.sys.Random.bytes(16) ?? []
+    if nonce.is_empty() { return Map.new<str, str>() }
+    let tag = std.enc.hex_str(nonce)
+    let args = Vec.new<str>()
+    for a in rows {
+        if a.state == "SHELL" { continue }
+        if args.len() >= 2048 { break }
+        if !args.is_empty() { args.push(";") }
+        args.push("display-message")
+        args.push("-p")
+        args.push("-t")
+        args.push(a.target.id.clone())
+        args.push("${tag}#{pane_id}")
+        args.push(";")
+        args.push("capture-pane")
+        args.push("-p")
+        args.push("-t")
+        args.push(a.target.id.clone())
+    }
+    if args.is_empty() { return Map.new<str, str>() }
+    let result = run("tmux", move args, 800, 4194304)
+    if result.code != 0 { return Map.new<str, str>() }
+    decode_screens(result.text, tag)
+}
+
+test "screen captures are keyed by pane ID including empty captures" {
+    let bodies = decode_screens("tag%5\none\n%2\ntag%4\n\ntag%12\nthree\n", "tag")
+    assert bodies.lookup("%5") == .Some("one\n%2\n")
+    assert bodies.lookup("%4") == .Some("\n")
+    assert bodies.lookup("%12") == .Some("three\n")
+}
+
+priv fn tmux_focus(t: Target, cfg: Config) -> bool needs { std.sys.Process, Cancellation, std.sys.Clock } {
+    let args: Vec<str> = ["switch-client", "-Z"]
+    if !cfg.client.is_empty() {
+        args.push("-c")
+        args.push(cfg.client.clone())
+    }
+    args.push("-t")
+    args.push("${t.session}:${t.window}.${t.id}")
+    run("tmux", move args, 1200, 4096).code == 0
+}
+
+test "linked sessions share a single stable row even with a multiline directory" {
+    let first = "$$1~f@2~f1.2~f%4~f300~fcodex~fwork~f/a\tb\nc~f11~f~f~r\n"
+    let second = "$$2~f@2~f2.2~f%4~f300~fcodex~fwork~f/a\tb\nc~f11~f~f~r\n"
+    let roster = tmux_rows("$first$second", "~", Config { session: "$$2" })
+    assert roster.rows.len() == 1
+    assert roster.rows[0].target.session == "$$2"
+    assert roster.rows[0].cwd == "/a\tb\nc"
+    assert roster.here.target.id == "%4"
+}

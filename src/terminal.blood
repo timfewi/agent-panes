@@ -1,0 +1,80 @@
+namespace panes
+
+// Keep escape sequences and incomplete UTF-8 bytes between terminal reads.
+priv struct KeyBuffer {
+    pending: Vec<u8> = [],
+    paste: bool = false,
+}
+
+priv fn keys(mut buffer: KeyBuffer, bytes: [u8], flush: bool) -> Vec<str> {
+    for b in bytes { buffer.pending.push(b) }
+    let raw = buffer.pending.view_of()
+    let out = Vec.new<str>()
+    let i = 0u64
+    loop {
+        if i >= raw.len() { break }
+        let start = i
+        let first = raw[i]
+        i = i + 1
+        if first == 27 {
+            if i == raw.len() && !flush { i = start; break }
+            if i < raw.len() && (raw[i] == 91 || raw[i] == 79) {
+                i = i + 1
+                let done = false
+                loop {
+                    if i >= raw.len() || i - start > 32 { break }
+                    let ch = raw[i]
+                    i = i + 1
+                    if ch >= 64 && ch <= 126 { done = true; break }
+                }
+                if !done && !flush && i - start <= 32 { i = start; break }
+            }
+        } else if first >= 192 {
+            let count = if first < 224 { 2u64 } else if first < 240 { 3u64 } else { 4u64 }
+            if start + count > raw.len() && !flush { i = start; break }
+            loop {
+                if i >= raw.len() || i - start >= count || raw[i] < 128 || raw[i] >= 192 { break }
+                i = i + 1
+            }
+        }
+        let key = std.text.from_utf8_lossy(raw[start..i])
+        if key == "\x1b[200~" { buffer.paste = true }
+        else if key == "\x1b[201~" { buffer.paste = false }
+        else if !buffer.paste { out.push(move key) }
+    }
+    let rest = buffer.pending.slice(i, buffer.pending.len())
+    buffer.pending = move rest
+    out
+}
+
+priv fn paint(rows: Vec<str>, previous: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let output = ""
+    if previous.len() != rows.len() { output.push("\x1b[2J") }
+    for i in 0..rows.len() {
+        if rows.len() != previous.len() || rows[i] != previous[i] {
+            output.push("\x1b[${i + 1};1H\x1b[K")
+            output.push(rows[i])
+        }
+    }
+    if !output.is_empty() { std.sys.Stdio.write_out(output)? }
+}
+
+priv fn dimensions(mut cfg: Config, fd: std.os.Fd) -> bool needs { std.sys.Tty } fails { std.sys.IoError } {
+    let size = std.sys.Tty.winsize(fd)?
+    let w = std.num.clamp(size.cols.to_u64(), 10, 1000)
+    let h = std.num.clamp(size.rows.to_u64(), 4, 500)
+    let changed = w != cfg.width || h != cfg.height
+    cfg.width = w
+    cfg.height = h
+    changed
+}
+
+test "arrow keys, literal escape, Unicode and bracketed paste" {
+    let reader = KeyBuffer {}
+    assert keys(mut reader, "\x1b[", false).is_empty()
+    let events = keys(mut reader, "B/界", false)
+    assert events.len() == 3 && events[0] == "\x1b[B" && events[2] == "界"
+    assert keys(mut reader, "\x1b[200~q\r\x1b[201~", false).is_empty()
+    assert keys(mut reader, "\x1b", false).is_empty()
+    assert keys(mut reader, "", true)[0] == "\x1b"
+}

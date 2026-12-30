@@ -1,0 +1,174 @@
+namespace panes
+
+priv struct Change {
+    code: str,
+    path: str,
+    stats: str = "—",
+}
+
+priv struct Preview {
+    summary: str = "",
+    counts: str = "",
+    head: str = "",
+    files: Vec<Change> = [],
+    lines: Vec<str> = [],
+}
+
+priv struct Query {
+    path: str,
+    patch: bool,
+    serial: u64,
+    screen: bool = false,
+    target: Target = Target {},
+}
+
+priv struct Answer {
+    serial: u64,
+    content: Preview,
+}
+
+priv struct Git {
+    root: str,
+    deadline: u64,
+    env: Vec<str>,
+    settings: Vec<str> = [],
+}
+
+priv fn git(g: Git, move args: Vec<str>) -> Capture needs { std.sys.Process, Cancellation, std.sys.Clock } {
+    let now = ms()
+    if now >= g.deadline { return Capture { limited: true } }
+    let cmd = std.sys.command("git")
+    cmd.timeout_ns = (g.deadline - now) * 1000000
+    cmd.env = .Some(g.env.clone())
+    cmd.stderr = .Null
+    cmd.args = ["--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false",
+                "-c", "core.hooksPath=/dev/null", "-c", "color.ui=false", "-C", g.root.clone()]
+    for setting in g.settings {
+        cmd.args.push("-c")
+        cmd.args.push(setting.clone())
+    }
+    for arg in move args { cmd.args.push(move arg) }
+    capture(cmd, 524288, true)
+}
+
+// Git runs clean and process filters even for a status read. Disable those
+// configured by the checkout before asking it to inspect a single file.
+priv fn prepare(mut g: Git) -> bool needs { std.sys.Process, Cancellation, std.sys.Clock } {
+    let keys = git(g, ["config", "-z", "--name-only", "--get-regexp", r#"^filter\..*\.(clean|process)$"#])
+    if keys.limited || keys.code > 1 { return false }
+    for key in keys.text.split("\x00") {
+        if key.is_empty() { continue }
+        if g.settings.len() >= 128 || key.contains("=") || key.len() > 256 || key.contains("�") { return false }
+        g.settings.push("$key=")
+    }
+    let top = git(g, ["rev-parse", "--show-toplevel"])
+    top.code == 0 && top.text == "${g.root}\n"
+}
+
+priv fn stats(raw: str) -> Map<str, str> {
+    let counts = Map.new<str, str>()
+    for line in raw.split("\x00") {
+        let .Ok(a) = try std.text.split_once(line, "\t") else { continue }
+        let .Ok(b) = try std.text.split_once(a.after, "\t") else { continue }
+        if a.before == "-" { counts.insert(b.after.clone(), "binary") }
+        else if decimal(a.before) && decimal(b.before) {
+            counts.insert(b.after.clone(), "+${a.before} -${b.before}")
+        }
+    }
+    counts
+}
+
+priv fn file_list(raw: str, counts: Map<str, str>) -> Preview {
+    let p = Preview {}
+    let staged = 0u64
+    let edited = 0u64
+    let fresh = 0u64
+    let conflicts = 0u64
+    for row in raw.split("\x00") {
+        if row.starts_with("## ") { p.head = clean(row[3..]); continue }
+        if row.len() < 4 || row.byte(2) != 32 || !row.is_char_boundary(2) { continue }
+        let code = row[0..2].clone()
+        let path = row[3..]
+        if code == "??" { fresh = fresh + 1 }
+        else if code.contains("U") || code == "AA" || code == "DD" { conflicts = conflicts + 1 }
+        else {
+            if code.byte(0) != 32 { staged = staged + 1 }
+            if code.byte(1) != 32 { edited = edited + 1 }
+        }
+        let delta = counts.lookup(path) ?? "—"
+        p.files.push(Change { code, path: clean(path), stats: delta })
+    }
+    p.counts = "$staged/$edited/$fresh/$conflicts"
+    p.summary = if p.files.is_empty() { "Clean working tree" } else {
+        "Files ${p.files.len()}    $staged staged    $edited edited    $fresh new    $conflicts conflicts"
+    }
+    p
+}
+
+priv fn diff_args() -> Vec<str> {
+    ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "--ignore-submodules=dirty"]
+}
+
+priv fn add_patch(mut p: Preview, g: Git, staged: bool) needs { std.sys.Process, Cancellation, std.sys.Clock } {
+    let args = diff_args()
+    args.push("--unified=2")
+    if staged { args.push("--cached") }
+    args.push("--")
+    let result = git(g, move args)
+    let heading = if staged { "STAGED" } else { "EDITED" }
+    if result.code != 0 { p.lines.push("$heading    Diff unavailable, too large or timed out"); return }
+    if result.text.is_empty() { return }
+    p.lines.push(heading.clone())
+    let n = 0u64
+    for row in result.text.lines() {
+        if n == 500 { p.lines.push("Preview truncated at 500 lines"); break }
+        let end = row.floor_char_boundary(std.num.min(2048, row.len()))
+        p.lines.push(clean(row[0..end].clone().replace("\t", "    ")))
+        n = n + 1
+    }
+}
+
+priv fn changes(cfg: Config, path: str, patch: bool) -> Preview needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs } {
+    if path.is_empty() { return Preview { summary: "No local working directory" } }
+    let cwd = std.sys.Fs.resolve(path) ?? ""
+    if !below(cwd, cfg.root) { return Preview { summary: "Outside the code root. Set --root to include this directory." } }
+    let checkout = place(cwd)
+    if checkout.root.is_empty() { return Preview { summary: "No Git repository" } }
+    if !below(checkout.root, cfg.root) { return Preview { summary: "Checkout outside the code root" } }
+    let g = Git { root: checkout.root.clone(), env: cfg.git_env.clone(), deadline: ms() + 1500 }
+    if !prepare(mut g) { return Preview { summary: "Cannot verify Git checkout" } }
+    let result = git(g, ["status", "--porcelain=v1", "--no-renames", "--branch", "--ignore-submodules=dirty", "-z"])
+    if result.limited { return Preview { summary: "Git status too large or timed out" } }
+    if result.code != 0 { return Preview { summary: "Git status unavailable" } }
+    let counts = Map.new<str, str>()
+    if !patch {
+        let n = result.text.split("\x00").len()
+        if n > 2 && n <= 202 {
+            let args = diff_args()
+            args.push("--numstat")
+            args.push("-z")
+            args.push("HEAD")
+            args.push("--")
+            let delta = git(g, move args)
+            if delta.code == 0 { counts = stats(delta.text) }
+        }
+    }
+    let p = file_list(result.text, counts)
+    if patch && !p.files.is_empty() {
+        add_patch(mut p, g, false)
+        add_patch(mut p, g, true)
+        for f in p.files {
+            if f.code == "??" { p.lines.push("Untracked files listed by name only"); break }
+        }
+    }
+    p
+}
+
+test "porcelain and numstat keep embedded separators and binary changes" {
+    let deltas = stats("12\t4\tsrc/a\tb\x00-\t-\timage\x00")
+    let p = file_list("## trunk\x00MM src/a\tb\x00?? new\x00UU conflict\x00 M image\x00", deltas)
+    assert p.head == "trunk" && p.files.len() == 4
+    assert p.files[0].path == "src/a b" && p.files[0].stats == "+12 -4"
+    assert p.files[3].stats == "binary"
+    assert p.summary == "Files 4    1 staged    2 edited    1 new    1 conflicts"
+}

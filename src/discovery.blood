@@ -1,0 +1,162 @@
+namespace panes
+
+priv fn is_agent(a: Agent, cfg: Config) -> bool {
+    cfg.names.contains(std.text.lower(a.name))
+}
+
+// The legacy pane browser and status bar explicitly opt in to reading
+// the visible screen. The agent workspace uses process metadata only.
+priv fn classify(mut a: Agent, body: str, mark: bool) needs { std.sys.Process, Cancellation, std.sys.Clock } {
+    let lines = body.trim().lines()
+    let tail = ""
+    for i in 0..lines.len() {
+        if i + 16 >= lines.len() { tail.push(std.text.lower(lines[i].trim())) }
+    }
+    if std.text.lower(a.title).contains("action required") || tail.contains("shift+← to answer")
+        || tail.contains("1. yes, proceed") || tail.contains("1. yes, allow")
+        || tail.contains("permission required") || tail.contains("enter to confirm")
+        || (tail.contains("esc to cancel") && tail.contains("enter")) {
+        a.state = "INPUT"
+        return
+    }
+    if tail.contains("esc to interrupt") || tail.contains("esc to stop") || tail.contains("ctrl+c to interrupt") {
+        a.state = "RUNNING"
+        return
+    }
+    for i in 0..lines.len() {
+        let line = lines[lines.len() - 1 - i].trim()
+        let low = std.text.lower(line)
+        if low.starts_with("error:") || low.starts_with("api error:") || low.starts_with("■ ")
+            || low.starts_with("✗ ") || low.starts_with("stream disconnected") {
+            a.state = "ERROR"
+            return
+        }
+        if line.starts_with("• ") && !line.starts_with("• Ran ") && !line.starts_with("• Called ")
+            && !line.starts_with("• Working") {
+            let hash = std.hash.fnv1a(line)
+            let key = "$hash"
+            if !a.active && key != a.seen { a.state = "NEW" }
+            else {
+                a.state = "IDLE"
+                if mark && a.seen != key {
+                    let _ = run("tmux", ["set-option", "-p", "-t", a.target.id.clone(), "@agent_seen", key.clone()], 400, 4096)
+                }
+            }
+            return
+        }
+    }
+    if a.state == "UNKNOWN" { a.state = "IDLE" }
+}
+
+priv fn pane_text(a: Agent, backend: str) -> str needs { std.sys.Process, Cancellation, std.sys.Clock } {
+    if a.target.id.is_empty() { return "" }
+    let result = if backend == "kitty" {
+        kitten(["@", "get-text", "--match", "id:${a.target.id}", "--extent", "screen"], 262144)
+    } else {
+        run("tmux", ["capture-pane", "-p", "-t", a.target.id.clone()], 800, 262144)
+    }
+    if result.code == 0 { result.text.clone() } else { "" }
+}
+
+priv fn snapshot(cfg: Config, screens: bool) -> Roster needs { std.sys.Process, Cancellation, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let local = if cfg.backend == "kitty" { kitty_snapshot(cfg) } else { tmux_snapshot(cfg) }
+    enrich(cfg, move local, screens)
+}
+
+priv fn enrich(cfg: Config, move local: Roster, screens: bool) -> Roster
+    needs { std.sys.Process, Cancellation, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if cfg.mode == "repos" {
+        let here = local.here.clone()
+        here.place = place(here.cwd)
+        return Roster { here, source: "Git" }
+    }
+    if !local.notice.is_empty() { return local }
+    let now = wall()
+    let browser = matches(["open", "status", "rows", "window"], cfg.mode)
+    let result = if browser { Roster { source: local.source.clone() } } else { controller(cfg, now, local) }
+    result.here = local.here.clone()
+    result.here.place = place(result.here.cwd)
+    let claimed = Set.new<str>()
+    for a in result.rows { let _ = claimed.insert(a.target.id.clone()) }
+    let cache = Map.new<str, Place>()
+    for a in move local.rows {
+        if claimed.contains(a.target.id) { continue }
+        if browser && cfg.backend == "tmux" && !cfg.here.is_empty()
+            && !result.here.target.session.is_empty() && result.here.target.session != a.target.session { continue }
+        if cfg.mode == "window" && a.target.window != result.here.target.window { continue }
+        let known = is_agent(a, cfg)
+        if !known && !browser { continue }
+        if cfg.mode == "status" && !known { continue }
+        if a.foreground_pid == 0 { a.foreground_pid = foreground(a.target.pid) }
+        let pid = a.foreground_pid
+        if pid != 0 {
+            let cwd = std.sys.Fs.read_link("/proc/$pid/cwd") ?? ""
+            if !cwd.is_empty() { a.cwd = move cwd }
+        }
+        if cfg.mode != "status" {
+            if cache.lookup(a.cwd) is .Some(found) { a.place = move found }
+            else {
+                a.place = place(a.cwd)
+                cache.insert(a.cwd.clone(), a.place.clone())
+            }
+        }
+        if !known { a.state = "SHELL" }
+        else if cfg.read_activity { activity(mut a, pid, cfg, now) }
+        result.rows.push(move a)
+    }
+    if browser && screens && cfg.backend == "tmux" {
+        let bodies = tmux_screens(result.rows)
+        for i in 0..result.rows.len() {
+            if bodies.lookup(result.rows[i].target.id) is .Some(body) {
+                classify(mut result.rows[i], body, cfg.mode == "status")
+            }
+            result.rows[i].seen = ""
+        }
+    }
+    result
+}
+
+priv fn discover(cfg: Config) -> Roster needs { std.sys.Process, Cancellation, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    snapshot(cfg, true)
+}
+
+priv fn focus(cfg: Config, key: str) -> bool needs { std.sys.Process, Cancellation, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    // IDs and PID must still match after the user has made their choice.
+    let .Some(a) = selected(snapshot(cfg, false), key) else { return false }
+    if a.target.id.is_empty() { return false }
+    if cfg.backend == "kitty" { kitty_focus(a.target) } else { tmux_focus(a.target, cfg) }
+}
+
+priv fn status(roster: Roster) -> str {
+    let first = ""
+    let input = 0u64
+    let errors = 0u64
+    let fresh = 0u64
+    let running = 0u64
+    for a in roster.rows {
+        match a.state {
+            "INPUT" => {
+                if input == 0 { first = " !${a.target.index}" }
+                input = input + 1
+            },
+            "ERROR" => { errors = errors + 1 },
+            "NEW" => { fresh = fresh + 1 },
+            "RUNNING" => { running = running + 1 },
+            _ => {},
+        }
+    }
+    "$first IN:$input ERR:$errors NEW:$fresh RUN:$running "
+}
+
+priv fn next_key(roster: Roster) -> str {
+    let n = roster.rows.len()
+    let start = 0u64
+    for i in 0..n {
+        if roster.rows[i].target.id == roster.here.target.id { start = i + 1 }
+    }
+    for i in 0..n {
+        let a = roster.rows[(start + i) % n]
+        if !a.target.id.is_empty() { return identity(a) }
+    }
+    ""
+}

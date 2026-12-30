@@ -1,0 +1,181 @@
+namespace panes
+
+priv fn file_row(cfg: Config, change: Change, details: bool) -> str {
+    let l = line(cfg)
+    let code = change.code
+    let color = if code.contains("U") || code == "DD" || code == "AA" { "31" }
+                else if code.byte(1) != 32 { "33" } else { "32" }
+    let marker = icon(cfg, "·", ".")
+    let x = if code.byte(0) == 32 { marker.clone() } else { code[0..1].clone() }
+    let y = if code.byte(1) == 32 { marker.clone() } else { code[1..2].clone() }
+    let stats = if change.stats == "—" && cfg.ascii { "-" } else { change.stats.clone() }
+    let glyph = icon(cfg, "", "-")
+    let path = if details { change.path.clone() } else { leaf(change.path) }
+    ink(mut l, "     $x      $y    ", color)
+    col(mut l, stats, 14, color)
+    ink(mut l, " $glyph  $path", color)
+    l.value
+}
+
+priv fn patch_row(cfg: Config, s: str, screen: bool) -> str {
+    let l = line(cfg)
+    let color = if screen { "" }
+                else if s == "STAGED" || s == "EDITED" { "1;36" }
+                else if s.starts_with("@@") { "34" }
+                else if s.starts_with("+") { "32" }
+                else if s.starts_with("-") { "31" }
+                else { "" }
+    ink(mut l, s, color)
+    l.value
+}
+
+priv fn heading(cfg: Config, a: Agent, v: View) -> str {
+    let l = line(cfg)
+    if cfg.mode == "open" {
+        let state = if v.paused { "Paused   End live" } else { "Live" }
+        ink(mut l, "$state    Ctrl-U / Ctrl-D Scroll   ", "1;36")
+        ink(mut l, a.title, "34")
+    } else {
+        let glyph = icon(cfg, "", "#")
+        let name = if a.place.repo.is_empty() { "WORKING TREE" } else { a.place.repo.clone() }
+        ink(mut l, "$glyph  $name", "1;36")
+        if !a.place.tree.is_empty() { ink(mut l, "   ${a.place.tree}", "32") }
+        if !a.place.branch.is_empty() {
+            let branch = icon(cfg, "", "*")
+            let n = std.num.min(24, l.room / 3)
+            ink(mut l, "   $branch ${prefix(a.place.branch, n)}", "35")
+        }
+        ink(mut l, "    ${v.preview.summary}", "1;36")
+    }
+    l.value
+}
+
+priv fn controller_preview(cfg: Config, a: Agent, details: bool, mut out: Vec<str>) {
+    let first = line(cfg)
+    ink(mut first, "${a.name}    ${a.team}    ${a.role}    ${a.task}", "1;36")
+    out.push(first.value)
+    let second = line(cfg)
+    ink(mut second, "Questions  ${a.questions}    Project  ${a.place.repo}", "34")
+    out.push(second.value)
+    if details {
+        let more = line(cfg)
+        ink(mut more, a.details, "35")
+        out.push(more.value)
+    }
+}
+
+priv fn preview_rows(cfg: Config, mut v: View, mut out: Vec<str>, limit: u64) {
+    let a = current(v)
+    out.push(separator(cfg))
+    if !a.registration.is_empty() { controller_preview(cfg, a, v.details, mut out); return }
+    let dir = line(cfg)
+    let folder = icon(cfg, "", "@")
+    ink(mut dir, "$folder  ", "34")
+    let room = dir.room
+    col(mut dir, clean(a.cwd), room, "1;34")
+    out.push(dir.value)
+    out.push(heading(cfg, a, v))
+    if v.details {
+        let details = line(cfg)
+        let t = a.target
+        ink(mut details, "${t.workspace}  ${t.index}  ${t.id}    ${v.preview.head}", "35")
+        out.push(details.value)
+    }
+    if out.len() + 1 >= limit { return }
+    let screen = cfg.mode == "open"
+    let text = screen || v.patch
+    let total = if text { v.preview.lines.len() } else { v.preview.files.len() }
+    if total == 0 { return }
+    v.page = limit - out.len() - 1
+    let last = if total > v.page { total - v.page } else { 0 }
+    v.scroll = if screen && !v.paused { last } else { std.num.min(v.scroll, last) }
+    let end = std.num.min(total, v.scroll + v.page)
+    let bar = line(cfg)
+    let label = if screen { "SCREEN" } else if v.patch { "DIFF" } else { "INDEX  WORK   NET LINES      FILE" }
+    ink(mut bar, "   $label     ${v.scroll + 1}-$end/$total    [ ] Scroll", "34")
+    out.push(bar.value)
+    for i in v.scroll..end {
+        if text { out.push(patch_row(cfg, v.preview.lines[i], screen)) }
+        else { out.push(file_row(cfg, v.preview.files[i], v.details)) }
+    }
+}
+
+priv fn frame(cfg: Config, mut v: View, now: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let tall = cfg.height >= 16
+    let limit = cfg.height - 2
+    if tall { out.push(banner(cfg, v.roster.here)) }
+    out.push(title(cfg, v.roster))
+    if tall { out.push("") }
+    if cfg.height >= 7 { out.push(commands(cfg, v)) }
+    if tall { out.push("") }
+    let sizes = layout(cfg, v.roster)
+    if cfg.height >= 8 { out.push(headings(cfg, sizes)) }
+    let free = if limit > out.len() { limit - out.len() } else { 1 }
+    let visible = if !tall || v.hidden { free } else { std.num.max(1, std.num.min(free - 6, free / 2)) }
+    if v.top > v.cursor { v.top = v.cursor }
+    if v.cursor >= v.top + visible { v.top = v.cursor + 1 - visible }
+    if v.top + visible > v.indices.len() {
+        v.top = if v.indices.len() > visible { v.indices.len() - visible } else { 0 }
+    }
+    for i in v.top..std.num.min(v.top + visible, v.indices.len()) {
+        let a = v.roster.rows[v.indices[i]]
+        out.push(agent_row(cfg, a, sizes, v.roster.here, i == v.cursor, now))
+    }
+    if v.indices.is_empty() {
+        let l = line(cfg)
+        let no_rows = if cfg.mode == "repos" { "No repositories under the selected root" }
+            else { "No agent panes. Use open to browse all panes." }
+        let text = if !v.roster.notice.is_empty() { v.roster.notice.clone() }
+                   else if !v.roster.rows.is_empty() { "No matches" } else { no_rows }
+        ink(mut l, text, "33")
+        out.push(l.value)
+    } else if tall && !v.hidden { preview_rows(cfg, mut v, mut out, limit) }
+    loop {
+        if out.len() >= limit { break }
+        out.push("")
+    }
+    let foot = line(cfg)
+    let pos = if v.indices.is_empty() { 0 } else { v.cursor + 1 }
+    let note = if !v.message.is_empty() { v.message.clone() }
+               else if !v.roster.notice.is_empty() && !v.indices.is_empty() { v.roster.notice.clone() }
+               else if v.input_only { "INPUT only    Tab Show all" }
+               else if v.window_only { "Current window    Ctrl-R Show all" }
+               else if cfg.demo { "Demo    Synthetic data" }
+               else if cfg.mode == "open" { "Read only    Live preview" }
+               else if cfg.mode == "repos" { "Git 3s    Ctrl-R Rescan" }
+               else { "Read only    Status 1s    Git 3s" }
+    ink(mut foot, "$pos / ${v.indices.len()}    $note", if v.message.is_empty() { "32" } else { "33" })
+    out.push(foot.value)
+    out.push("")
+    out
+}
+
+priv fn screen_preview(text: str) -> Preview {
+    let result = Preview {}
+    for row in text.lines() { result.lines.push(clean(row)) }
+    result
+}
+
+priv fn get_preview(cfg: Config, q: Query) -> Preview needs { std.sys.Process, Cancellation, std.sys.Fs, std.sys.Clock } {
+    if cfg.demo { return demo_preview(q.patch) }
+    if q.screen {
+        let s = pane_text(Agent { target: q.target.clone() }, cfg.backend)
+        return screen_preview(s)
+    }
+    changes(cfg, q.path, q.patch)
+}
+
+priv fn request(v: View, cfg: Config) -> Query {
+    let a = current(v)
+    Query { path: a.cwd.clone(), patch: v.patch, serial: v.serial,
+            screen: cfg.mode == "open", target: a.target.clone() }
+}
+
+priv fn show_frame(cfg: Config, move roster: Roster) needs { std.sys.Process, Cancellation, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let v = View { roster }
+    refilter(mut v)
+    if !v.indices.is_empty() { v.preview = get_preview(cfg, request(v, cfg)) }
+    let rows = frame(cfg, mut v, wall())
+    std.sys.Stdio.write_out(std.text.join(rows, "\n"))?
+}

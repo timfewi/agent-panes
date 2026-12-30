@@ -1,0 +1,158 @@
+namespace panes
+
+priv struct View {
+    roster: Roster,
+    indices: Vec<u64> = [],
+    cursor: u64 = 0,
+    top: u64 = 0,
+    search: str = "",
+    typing: bool = false,
+    input_only: bool = false,
+    window_only: bool = false,
+    details: bool = false,
+    patch: bool = false,
+    hidden: bool = false,
+    paused: bool = false,
+    scroll: u64 = 0,
+    page: u64 = 1,
+    serial: u64 = 0,
+    preview: Preview = Preview {},
+    message: str = "",
+}
+
+priv fn current(v: View) -> Agent {
+    if v.cursor >= v.indices.len() { return Agent {} }
+    v.roster.rows[v.indices[v.cursor]].clone()
+}
+
+priv fn query_text(a: Agent) -> str {
+    let t = a.target
+    let p = a.place
+    std.text.lower("${a.state} ${a.name} ${p.repo} ${a.cwd} ${p.tree} ${p.branch} ${t.workspace} ${t.index} ${t.id} ${a.title} ${a.team} ${a.role} ${a.task}")
+}
+
+priv fn filter_rows(mut v: View, key: str) {
+    v.indices.clear()
+    let needle = std.text.lower(v.search)
+    for i in 0..v.roster.rows.len() {
+        let a = v.roster.rows[i]
+        if v.input_only && a.state != "INPUT" { continue }
+        if v.window_only && v.roster.here.target.window != a.target.window { continue }
+        if !needle.is_empty() && !query_text(a).contains(needle) { continue }
+        if !key.is_empty() && identity(a) == key { v.cursor = v.indices.len() }
+        v.indices.push(i)
+    }
+    if v.indices.is_empty() { v.cursor = 0 }
+    else if v.cursor >= v.indices.len() { v.cursor = v.indices.len() - 1 }
+}
+
+priv fn update_rows(mut v: View, move roster: Roster) {
+    let key = identity(current(v))
+    v.roster = move roster
+    filter_rows(mut v, key)
+}
+
+priv fn refilter(mut v: View) {
+    v.cursor = 0
+    v.top = 0
+    filter_rows(mut v, "")
+}
+
+priv fn step(mut v: View, up: bool) {
+    if v.indices.is_empty() { return }
+    if up {
+        v.cursor = if v.cursor > 0 { v.cursor - 1 } else { v.indices.len() - 1 }
+    } else { v.cursor = (v.cursor + 1) % v.indices.len() }
+}
+
+priv fn backspace(s: str) -> str {
+    if s.is_empty() { return "" }
+    s[0..std.text.prev_grapheme(s, s.len())].clone()
+}
+
+// Returns a command for the event loop. Input changes are kept pure so
+// keyboard behavior is identical in a popup, an overlay and a test.
+priv fn keypress(mut v: View, key: str, mode: str) -> str {
+    v.message = ""
+    if key == "\x03" || key == "\x04" && mode != "open" { return "quit" }
+    if v.typing {
+        if key == "\x1b" {
+            v.search = ""
+            v.typing = false
+            refilter(mut v)
+        } else if key == "\r" || key == "\n" { v.typing = false; return "jump" }
+        else if key == "\x1b[A" { step(mut v, true) }
+        else if key == "\x1b[B" { step(mut v, false) }
+        else {
+            if key == "\x7f" || key == "\x08" { v.search = backspace(v.search) }
+            else if key == "\x15" { v.search = "" }
+            else if v.search.len() < 512 && clean(key) == key { v.search.push(key) }
+            refilter(mut v)
+        }
+        return ""
+    }
+    match key {
+        "q" | "\x1b" => { return "quit" },
+        "j" | "\x1b[B" | "\x0e" => { step(mut v, false) },
+        "k" | "\x1b[A" | "\x10" => { step(mut v, true) },
+        "g" | "\x1b[H" => { v.cursor = 0 },
+        "G" => { if !v.indices.is_empty() { v.cursor = v.indices.len() - 1 } },
+        "/" | "i" => { v.typing = true },
+        "\r" | "\n" => { return "jump" },
+        "l" => { if mode == "repos" { return "lazygit" } },
+        "\x12" => {
+            v.input_only = false
+            v.window_only = false
+            v.search = ""
+            v.paused = false
+            filter_rows(mut v, "")
+            return "refresh"
+        },
+        "\t" => {
+            v.input_only = !v.input_only
+            refilter(mut v)
+        },
+        "\x17" => {
+            v.window_only = !v.window_only
+            refilter(mut v)
+        },
+        "d" => { v.details = !v.details },
+        "p" => {
+            if mode == "open" { v.hidden = !v.hidden }
+            else { v.patch = !v.patch }
+            v.scroll = 0
+            v.paused = false
+        },
+        "[" | "\x1b[5~" | "\x15" => {
+            let amount = if key == "[" { 1u64 } else { std.num.max(1, v.page / 2) }
+            if mode == "open" && !v.paused {
+                v.paused = true
+                v.scroll = if v.preview.lines.len() > v.page { v.preview.lines.len() - v.page } else { 0 }
+            }
+            v.scroll = if v.scroll > amount { v.scroll - amount } else { 0 }
+        },
+        "]" | "\x1b[6~" | "\x04" => {
+            v.scroll = v.scroll + if key == "]" { 1u64 } else { std.num.max(1, v.page / 2) }
+        },
+        "\x1b[F" | "\x1b[4~" => {
+            v.paused = false
+            v.scroll = v.preview.files.len() + v.preview.lines.len()
+        },
+        _ => {},
+    }
+    ""
+}
+
+test "selection follows identity across refreshes and supports path search" {
+    let a = Agent { cwd: "/tmp/one", state: "INPUT" }
+    let b = Agent { cwd: "/tmp/two", state: "RUNNING" }
+    let v = View { roster: Roster { rows: [a.clone(), b.clone()] } }
+    refilter(mut v)
+    step(mut v, false)
+    update_rows(mut v, Roster { rows: [b.clone(), a.clone()] })
+    assert v.cursor == 0 && current(v).cwd == "/tmp/two"
+    for key in ["/", "O", "N"] { let _ = keypress(mut v, key, "workspace") }
+    assert v.indices.len() == 1 && current(v).cwd == "/tmp/one"
+    let _ = keypress(mut v, "\x1b", "workspace")
+    assert !v.typing && v.indices.len() == 2
+}

@@ -1,0 +1,118 @@
+namespace panes
+
+// Never relay terminal escapes from process names, paths, titles or patches.
+priv fn clean(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || (c >= 0x202a && c <= 0x202e)
+            || (c >= 0x2066 && c <= 0x2069) || c == 0x2028 || c == 0x2029 {
+            out.push(" ")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+priv fn decimal(s: str) -> bool {
+    if s.is_empty() || s.len() > 19 { return false }
+    for i in 0..s.len() {
+        if s.byte(i) < 48 || s.byte(i) > 57 { return false }
+    }
+    true
+}
+
+priv fn leaf(path: str) -> str { std.path.file_name(path) ?? "" }
+priv fn parent(path: str) -> str { std.path.parent(path) ?? "" }
+priv fn child(dir: str, name: str) -> str { std.path.join(dir, name) }
+
+priv fn below(path: str, root: str) -> bool {
+    root.starts_with("/") && (path == root || (root == "/" && path.starts_with("/")) || path.starts_with("$root/"))
+}
+
+priv fn short_path(path: str, home: str) -> str {
+    if !below(path, home) || home == "/" { return clean(path) }
+    let rest = path[home.len()..]
+    clean("~$rest")
+}
+
+priv fn wall() -> u64 needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall().ns
+    if t < 0 { 0 } else { t.to_u64() / 1000000000 }
+}
+
+priv fn ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+priv fn age(now: u64, stamp: u64) -> str {
+    if stamp == 0 || stamp > now { return "—" }
+    let n = now - stamp
+    if n < 60 { "${n}s" } else if n < 3600 { "${n / 60}m" } else { "${n / 3600}h" }
+}
+
+priv struct Config {
+    mode: str = "workspace",
+    backend: str = "tmux",
+    session: str = "",
+    client: str = "",
+    here: str = "",
+    home: str = "",
+    root: str = "",
+    claude: str = "",
+    controller: str = "",
+    names: Vec<str> = [],
+    git_env: Vec<str> = [],
+    ascii: bool = false,
+    color: bool = true,
+    json: bool = false,
+    once: bool = false,
+    all_repos: bool = false,
+    read_activity: bool = true,
+    overlay: bool = false,
+    demo: bool = false,
+    width: u64 = 128,
+    height: u64 = 34,
+}
+
+priv fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+priv fn agent_names(extra: str) -> Vec<str> {
+    let names: Vec<str> = ["codex", "claude", "gemini", "opencode", "jcode", "co", "oc", "aider"]
+    for s in extra.split(",") {
+        let name = std.text.lower(s.trim())
+        if !name.is_empty() && !names.contains(name) { names.push(move name) }
+    }
+    names
+}
+
+priv fn config() -> Config needs { std.sys.Env } {
+    let path = env("PATH")
+    let home = env("HOME")
+    let kitty = env("KITTY_WINDOW_ID")
+    let backend = if env("TMUX").is_empty() && !kitty.is_empty() { "kitty" } else { "tmux" }
+    let root = std.sys.Env.var("AGENT_PANES_ROOT") ?? child(home, "code")
+    let claude = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? child(home, ".claude")
+    let controller = env("AGENT_PANES_CONTROLLER")
+    Config {
+        backend, home, root, claude, controller,
+        names: agent_names(env("AGENT_PANES_AGENTS")),
+        read_activity: env("AGENT_PANES_ACTIVITY") != "0",
+        color: env("NO_COLOR").is_empty(),
+        ascii: env("AGENT_PANES_ASCII") == "1",
+        git_env: ["PATH=$path", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+                  "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1", "GIT_OPTIONAL_LOCKS=0"],
+    }
+}
+
+test "labels cannot change the terminal and roots end on path boundaries" {
+    assert clean("a\x1b[2J\tb\nc") == "a [2J b c"
+    assert below("/code", "/code")
+    assert !below("/code-2", "/code")
+    assert short_path("/user/code", "/user") == "~/code"
+}
+
+priv fn matches(options: [str], value: str) -> bool {
+    for s in options { if s == value { return true } }
+    false
+}

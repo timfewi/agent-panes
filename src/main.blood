@@ -1,0 +1,145 @@
+namespace panes
+
+priv const HELP: str = r#"agent-panes 0.1.0   Agent workspaces for tmux and Kitty
+
+Usage   agent-panes [workspace|open|repos|list|next|status] [options]
+
+  workspace   Browse local agents and inspect their Git changes (default)
+  open        Browse terminal panes with live screen previews
+  repos       Find repositories and open a new window there
+  list        Print agents without opening a terminal UI
+  next        Focus the next agent
+  status      Print a short status line for tmux
+
+  --backend tmux|kitty    Select the terminal, auto-detected by default
+  --root DIR              Limit Git previews and repository discovery
+  --all                   Include clean checkouts in repos
+  --agents NAME,NAME      Recognize additional executable names
+  --no-activity           Skip Claude and Codex session files
+  --controller FILE       Read a local agent summary for tmux
+  --overlay               Use Kitty overlay permissions for live refreshes
+  --here ID               Originating Kitty window or tmux pane
+  --session ID            Originating tmux session
+  --client NAME           Originating tmux client
+  --ascii                 Replace icons with plain text
+  --no-color              Disable color
+  --json                  Print the roster as JSON
+  --once                  Print one frame without a terminal
+  --width N --height N    Size of a single frame
+  --demo                  Use synthetic data, with no terminal or Git queries
+  --help --version
+
+Keys    j/k move   / search   Enter jump   p diff   d details   [ ] scroll   q close
+"#
+
+priv fn parse(mut cfg: Config, args: Vec<str>) -> str {
+    let pos = Vec.new<str>()
+    let i = 0u64
+    loop {
+        if i >= args.len() { break }
+        let arg = args[i]
+        i = i + 1
+        match arg {
+            "-h" | "--help" => { cfg.mode = "help"; return "" },
+            "-V" | "--version" => { cfg.mode = "version"; return "" },
+            "--demo" => { cfg.demo = true },
+            "--all" => { cfg.all_repos = true },
+            "--json" => { cfg.json = true },
+            "--once" => { cfg.once = true },
+            "--ascii" => { cfg.ascii = true },
+            "--overlay" => { cfg.overlay = true },
+            "--no-activity" => { cfg.read_activity = false },
+            "--no-color" => { cfg.color = false },
+            "--backend" | "--root" | "--agents" | "--here" | "--session" | "--client"
+                | "--controller" | "--width" | "--height" => {
+                if i == args.len() { return "Missing value for $arg" }
+                let v = args[i]
+                i = i + 1
+                match arg {
+                    "--backend" => { cfg.backend = v.clone() },
+                    "--root" => { cfg.root = v.clone() },
+                    "--agents" => { cfg.names = agent_names(v) },
+                    "--here" => { cfg.here = v.clone() },
+                    "--session" => { cfg.session = v.clone() },
+                    "--client" => { cfg.client = v.clone() },
+                    "--controller" => { cfg.controller = v.clone() },
+                    "--width" => { cfg.width = number(v) },
+                    "--height" => { cfg.height = number(v) },
+                    _ => {},
+                }
+            },
+            _ => {
+                if arg.starts_with("-") { return "Unknown option $arg" }
+                pos.push(arg.clone())
+            },
+        }
+    }
+    if !pos.is_empty() { cfg.mode = pos[0].clone() }
+    // Also accept a positional session and client from existing tmux bindings.
+    if pos.len() > 1 { cfg.session = pos[1].clone() }
+    if pos.len() > 2 && cfg.mode != "repos" { cfg.client = pos[2].clone() }
+    if pos.len() > 3 { return "Too many arguments" }
+    if !matches(["workspace", "open", "list", "next", "status", "rows", "window", "repos"], cfg.mode) {
+        return "Unknown command ${cfg.mode}"
+    }
+    if !matches(["tmux", "kitty"], cfg.backend) { return "Expected --backend tmux or kitty" }
+    if cfg.overlay && cfg.backend != "kitty" { return "Use --overlay with --backend kitty" }
+    if cfg.width < 10 || cfg.width > 1000 || cfg.height < 4 || cfg.height > 500 {
+        return "Use a width between 10 and 1000 and a height between 4 and 500"
+    }
+    ""
+}
+
+priv fn report(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("agent-panes: ${clean(msg)}")
+    1
+}
+
+priv fn print_rows(roster: Roster, cfg: Config) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if cfg.json {
+        let data = std.json.encode(roster.rows)
+        std.sys.Stdio.write_out("$data\n")?
+        return
+    }
+    for a in roster.rows {
+        let t = a.target
+        let text = "${t.id}\t${a.state}\t${a.name}\t${a.place.repo}\t${clean(a.cwd)}\t${a.place.tree}\t${a.place.branch}\t${t.workspace}\t${t.index}"
+        std.sys.Stdio.write_out("$text\n")?
+    }
+}
+
+priv fn start() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, Cancellation, std.os.Libc, std.sys.Poll, std.sys.Tty, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
+    let cfg = config()
+    let message = parse(mut cfg, std.os.args())
+    if !message.is_empty() { return report(message) }
+    if cfg.mode == "help" { std.sys.Stdio.write_out(HELP)?; return 0 }
+    if cfg.mode == "version" { std.sys.Stdio.write_out("agent-panes 0.1.0\n")?; return 0 }
+    if cfg.here.is_empty() {
+        cfg.here = if cfg.backend == "kitty" { env("KITTY_WINDOW_ID") } else { env("TMUX_PANE") }
+    }
+    cfg.root = std.sys.Fs.resolve(cfg.root) ?? ""
+    if cfg.demo { cfg.home = "/home/demo" }
+    let roster = if cfg.demo { demo_roster(cfg, wall()) } else { discover(cfg) }
+    if cfg.mode == "repos" && !cfg.demo && (cfg.once || cfg.json) {
+        let here = roster.here.clone()
+        roster = repo_snapshot(cfg, here)
+    }
+    if !roster.notice.is_empty() { return report(roster.notice) }
+    if cfg.json || matches(["list", "rows", "window"], cfg.mode) { print_rows(roster, cfg)?; return 0 }
+    if cfg.mode == "status" { std.sys.Stdio.write_out(status(roster))?; return 0 }
+    if cfg.mode == "next" {
+        if cfg.demo { return 0 }
+        let key = next_key(roster)
+        if key.is_empty() || !focus(cfg, key) { return report("No available agent pane") }
+        return 0
+    }
+    if cfg.once { show_frame(cfg, move roster)? } else { run_ui(cfg, move roster)? }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Foreground } {
+        std.sys.Process.ignore_sigpipe()
+        start() ?? report("Terminal I/O failed. Run inside a terminal or use --once.")
+    }
+}

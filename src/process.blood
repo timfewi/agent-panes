@@ -1,0 +1,65 @@
+namespace panes
+
+// A newer request supersedes a running preview. Closing either queue cancels
+// the worker's whole subprocess group, including a Git command's children.
+priv shareable service Cancellation {
+    fn requested() -> bool;
+}
+
+priv layer Foreground: Cancellation {
+    fn requested() -> bool { false }
+}
+
+priv layer PreviewQueue(input: std.sync.Channel<Query>): Cancellation {
+    fn requested() -> bool { input.is_closed() || input.len() > 0 }
+}
+
+priv layer ScanQueue(input: std.sync.Channel<Scan>): Cancellation {
+    fn requested() -> bool { input.is_closed() || input.len() > 0 }
+}
+
+priv struct Capture {
+    code: u64 = 127,
+    text: str = "",
+    limited: bool = false,
+}
+
+priv fn capture(cmd: std.sys.Command, limit: u64, grouped: bool) -> Capture
+    needs { std.sys.Process, std.sys.Clock, Cancellation } {
+    if Cancellation.requested() { return Capture { limited: true } }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: grouped, reset_sigpipe: true,
+    }
+    let deadline = std.sys.Clock.now() + cmd.timeout_ns
+    let .Ok(child_process) = try std.sys.spawn_io(cmd, opts) else { return Capture {} }
+    let pipe = move child_process
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline || bytes.len() > limit || Cancellation.requested() {
+            std.sys.IoChild.abort(move pipe)
+            return Capture { limited: true }
+        }
+        let wait = std.num.min(16000000, deadline - now)
+        match try pipe.read_stdout_within(mut bytes, wait) {
+            .Ok(n) => { if n == 0 { break } },
+            .Err(e) => {
+                if e.kind == .TimedOut { continue }
+                std.sys.IoChild.abort(move pipe)
+                return Capture {}
+            },
+        }
+    }
+    let status = std.sys.IoChild.close_exit(move pipe) ?? std.sys.Exit.Unknown
+    let code = match status { .Code(n) => n.to_u64(), _ => 128 }
+    Capture { code, text: std.bytes.Bytes.into_str_lossy(move bytes) }
+}
+
+// Every command is an argv vector, never a shell expression.
+priv fn run(program: str, move args: Vec<str>, timeout_ms: u64, limit: u64) -> Capture
+    needs { std.sys.Process, std.sys.Clock, Cancellation } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.timeout_ns = timeout_ms * 1000000
+    capture(cmd, limit, true)
+}

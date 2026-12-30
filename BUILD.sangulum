@@ -1,0 +1,45 @@
+target agent-panes {
+    rule "blood-program"
+    entry "panes.main"
+    inputs [
+        "package.blood",
+        "package.lock",
+        "src/activity.blood",
+        "src/app.blood",
+        "src/controller.blood",
+        "src/core.blood",
+        "src/demo.blood",
+        "src/discovery.blood",
+        "src/git.blood",
+        "src/kitty.blood",
+        "src/main.blood",
+        "src/model.blood",
+        "src/navigation.blood",
+        "src/overlay.blood",
+        "src/preview.blood",
+        "src/process.blood",
+        "src/repositories.blood",
+        "src/screen.blood",
+        "src/table.blood",
+        "src/terminal.blood",
+        "src/tmux.blood",
+    ]
+    tests [
+        "src/activity.blood",
+        "src/controller.blood",
+        "src/core.blood",
+        "src/demo.blood",
+        "src/git.blood",
+        "src/kitty.blood",
+        "src/model.blood",
+        "src/navigation.blood",
+        "src/overlay.blood",
+        "src/repositories.blood",
+        "src/screen.blood",
+        "src/table.blood",
+        "src/terminal.blood",
+        "src/tmux.blood",
+    ]
+    outputs ["build/agent-panes"]
+    needs []
+}

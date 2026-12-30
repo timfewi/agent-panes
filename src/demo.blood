@@ -1,0 +1,49 @@
+namespace panes
+
+// A deterministic fixture for trying the UI without reading any pane.
+priv fn demo_roster(cfg: Config, now: u64) -> Roster {
+    let roster = Roster { source: "Demo" }
+    let names = ["claude", "codex", "codex", "claude", "gemini", "opencode"]
+    let repos = ["atlas", "agent-panes", "ui", "atlas", "search", "docs"]
+    let states = ["RUNNING", "RUNNING", "INPUT", "IDLE", "RECENT", "RUNNING"]
+    let branches = ["main", "feat/preview", "main", "fix/paging", "trunk", "main"]
+    let paths = ["apps/atlas/api", "tools/agent-panes/src", "apps/ui", ".worktrees/atlas/page", "services/search", "docs"]
+    let ages = [4201u64, 87, 30, 986, 7, 1369]
+    for i in 0..names.len() {
+        let id = i + 1
+        let route = if cfg.backend == "kitty" { "$id" } else { "%$id" }
+        let a = Agent {
+            name: names[i].clone(), state: states[i].clone(),
+            stamp: if now > ages[i] { now - ages[i] } else { 0 },
+            cwd: "/home/demo/code/${paths[i]}",
+            place: Place { root: paths[i].clone(), repo: repos[i].clone(), branch: branches[i].clone(),
+                           tree: if i == 3 { "page" } else { "" } },
+            target: Target { id: route, index: "$id.0", workspace: if i < 4 { "CORE" } else { "WEB" } },
+        }
+        if i == 1 { roster.here = a.clone() }
+        roster.rows.push(move a)
+    }
+    roster
+}
+
+priv fn demo_preview(patch: bool) -> Preview {
+    let p = file_list("## main...origin/main\x00 M README.md\x00M  src/main.blood\x00 M src/preview.blood\x00 M src/kitty.blood\x00?? tests/navigation.blood\x00",
+                      stats("8\t2\tREADME.md\x0014\t3\tsrc/main.blood\x0037\t13\tsrc/preview.blood\x0012\t5\tsrc/kitty.blood\x00"))
+    if patch {
+        p.lines = ["EDITED", "diff --git a/README.md b/README.md", "@@ -1 +1 @@", "-Browse panes", "+Browse agents in tmux and Kitty", "STAGED", "diff --git a/src/main.blood b/src/main.blood", "+namespace panes"]
+    }
+    p
+}
+
+test "all supported frame sizes keep the footer and selected row visible" {
+    for h in [4u64, 6, 8, 15, 16, 20, 32, 52] {
+        let cfg = Config { height: h, color: false, width: 80, ascii: true }
+        let v = View { roster: demo_roster(cfg, 5000), preview: demo_preview(false) }
+        refilter(mut v)
+        v.cursor = 5
+        let rows = frame(cfg, mut v, 5000)
+        assert rows.len() == h && rows[h - 2].contains("6 / 6")
+        assert std.text.join(rows, "\n").contains("opencode")
+        for row in rows { assert std.text.str_width(row) <= 80 }
+    }
+}

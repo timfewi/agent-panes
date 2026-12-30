@@ -1,0 +1,99 @@
+namespace panes
+
+// Read only the executable name and, for common interpreters, the script.
+// Avoid carrying arguments or environment values into a row or diagnostics.
+priv fn kitty_command(p: std.json.Cursor) -> str fails { std.json.Bad } {
+    let cmd = p.field("cmdline")?
+    let exe = leaf(cmd.index(0)?.as_str()?)
+    if matches(["node", "nodejs", "bun", "python3", "python"], exe) {
+        let script = leaf(cmd.index(1)?.as_str()?)
+        if !script.is_empty() && !script.starts_with("-") {
+            return std.text.strip_suffix(script, ".js") ?? script.clone()
+        }
+    }
+    exe
+}
+
+priv fn kitty_row(w: std.json.Cursor, os_id: u64, tab: u64, cfg: Config) -> Agent fails { std.json.Bad } {
+    let id = w.field("id")?.as_u64()?
+    let pid = w.field("pid")?.as_u64()?
+    let target = Target {
+        id: "$id", pid, session: "$os_id", window: "$tab", index: "$tab.$id",
+        workspace: "Kitty $os_id",
+    }
+    let a = Agent {
+        target, name: clean(kitty_command(w) ?? "shell"),
+        cwd: w.str_or("cwd", "")?, active: w.bool_or("is_focused", false)?,
+    }
+    if cfg.mode == "open" { a.title = clean(w.str_or("title", "")?) }
+    if w.opt_field("foreground_processes")? is .Some(items) {
+        let processes = items
+        loop {
+            let .Some(proc) = processes.next_elem()? else { break }
+            let name = kitty_command(proc) ?? ""
+            if name.is_empty() { continue }
+            let dir = proc.str_or("cwd", "") ?? ""
+            if !dir.is_empty() { a.cwd = move dir }
+            a.name = clean(name)
+            a.foreground_pid = proc.u64_or("pid", 0) ?? 0
+            if cfg.names.contains(std.text.lower(name)) { break }
+        }
+    }
+    a
+}
+
+priv fn kitty_rows(text: str, cfg: Config) -> Roster fails { std.json.Bad } {
+    let os_windows = std.json.Cursor.new(text)
+    let roster = Roster { source: "Kitty" }
+    loop {
+        let .Some(osw) = os_windows.next_elem()? else { break }
+        let os_id = osw.field("id")?.as_u64()?
+        let tabs = osw.field("tabs")?
+        loop {
+            let .Some(tab) = tabs.next_elem()? else { break }
+            let tab_id = tab.field("id")?.as_u64()?
+            let windows = tab.field("windows")?
+            loop {
+                let .Some(w) = windows.next_elem()? else { break }
+                let .Ok(a) = try kitty_row(w, os_id, tab_id, cfg) else { continue }
+                if a.target.pid == 0 || a.name == "agent-panes" { continue }
+                if a.target.id == cfg.here || (cfg.here.is_empty() && (w.bool_or("is_self", false)? || a.active)) {
+                    roster.here = a.clone()
+                }
+                roster.rows.push(move a)
+            }
+        }
+    }
+    roster
+}
+
+priv fn kitty_snapshot(cfg: Config) -> Roster needs { std.sys.Process, Cancellation, std.sys.Clock } {
+    let result = kitten(["@", "ls"], 8388608)
+    if result.code != 0 {
+        return Roster { notice: "Cannot list Kitty windows. Use the Kitty overlay binding with remote control." }
+    }
+    kitty_rows(result.text, cfg) ?? Roster { notice: "Invalid response from Kitty" }
+}
+
+priv fn kitty_focus(t: Target) -> bool needs { std.sys.Process, Cancellation, std.sys.Clock } {
+    if !decimal(t.id) || t.pid == 0 { return false }
+    kitten(["@", "focus-window", "--match", "id:${t.id} and pid:${t.pid}"], 4096).code == 0
+}
+
+test "Kitty uses a foreground agent and keeps arguments out of its data model" {
+    let text = r#"[{"id":2,"tabs":[{"id":6,"windows":[{"id":23,"pid":42,"cmdline":["sh"],"env":{"X":"private"},"foreground_processes":[{"pid":43,"cmdline":["node","/bin/codex.js","private"],"cwd":"/code/site"}]}]}]}]"#
+    let rows = kitty_rows(text, Config { names: ["codex"] })?.rows
+    assert rows.len() == 1
+    assert rows[0].name == "codex" && rows[0].cwd == "/code/site"
+    assert rows[0].target.pid == 42 && rows[0].foreground_pid == 43
+    assert !std.json.encode(rows).contains("private")
+}
+
+// kitten may talk to Kitty through /dev/tty. A child in a new background
+// process group would be stopped by SIGTTOU as soon as it sets raw mode.
+priv fn kitten(args: Vec<str>, cap: u64) -> Capture needs { std.sys.Process, Cancellation, std.sys.Clock } {
+    let cmd = std.sys.command("kitten")
+    cmd.args = args.clone()
+    cmd.timeout_ns = 1800000000
+    capture(cmd, cap, false)
+}

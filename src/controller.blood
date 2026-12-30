@@ -1,0 +1,75 @@
+namespace panes
+
+priv fn label(c: std.json.Cursor, key: str) -> str {
+    let v = c.str_or(key, "") ?? ""
+    if v.contains("/") || v.contains("\\") { return "" }
+    clean(v[0..v.floor_char_boundary(std.num.min(100, v.len()))]).trim()
+}
+
+priv fn registrations(raw: str, now: u64, local: Roster) -> Roster fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(raw)
+    let stamp = doc.field("updated_at")?.as_u64()?
+    if stamp > now || now - stamp > 30 { return Roster { source: "Controller stale" } }
+    if doc.bool_or("offline", false)? { return Roster { source: "Controller offline" } }
+    let entries = doc.field("agents")?
+    let roster = Roster { source: "Controller" }
+    let ids = Set.new<str>()
+    let claimed = Set.new<str>()
+    loop {
+        let .Some(rec) = entries.next_elem()? else { break }
+        let id = label(rec, "id")
+        if id.is_empty() || !ids.insert(id.clone()) { continue }
+        let pid = rec.u64_or("pane_pid", 0) ?? 0
+        let pane = label(rec, "pane_id")
+        let a = Agent {
+            registration: id.clone(), name: label(rec, "agent"),
+            role: label(rec, "role"), team: label(rec, "team"), task: label(rec, "task"),
+            state: std.text.upper(label(rec, "state")),
+            stamp: rec.u64_or("updated_at", 0) ?? 0,
+            questions: rec.u64_or("questions", 0) ?? 0,
+            place: Place { repo: label(rec, "project") },
+        }
+        if pid != 0 && !claimed.contains(pane) {
+            for row in local.rows {
+                if row.target.id == pane && row.target.pid == pid {
+                    a.target = row.target.clone()
+                    let _ = claimed.insert(pane.clone())
+                    break
+                }
+            }
+        }
+        if a.name.is_empty() { a.name = if a.target.id.is_empty() { "Detached" } else { "Worker" } }
+        if a.team.is_empty() { a.team = "Solo" }
+        if !matches(["IDLE", "RUNNING", "INPUT", "ERROR", "DONE", "STOPPED", "BLOCKED"], a.state) {
+            a.state = "UNKNOWN"
+        }
+        if a.questions > 0 { a.state = "INPUT" }
+        let fields = Vec.new<str>()
+        for key in ["dependency", "build_id", "research", "budget", "pressure", "last_operation"] {
+            let item = label(rec, key)
+            if !item.is_empty() { fields.push("$key  $item") }
+        }
+        let until = rec.u64_or("grant_until", 0) ?? 0
+        if until > now { fields.push("grant  ${age(until, now)}") }
+        a.details = std.text.join(fields, "    ")
+        roster.rows.push(move a)
+    }
+    roster
+}
+
+priv fn controller(cfg: Config, now: u64, local: Roster) -> Roster needs { std.sys.Fs, std.os.Libc } {
+    if cfg.controller.is_empty() || cfg.backend != "tmux" || !(std.sys.Fs.exists(cfg.controller) ?? false) {
+        return Roster { source: local.source.clone() }
+    }
+    let raw = metadata(cfg.controller, 262144, false)
+    registrations(raw, now, local) ?? Roster { source: "Controller unavailable" }
+}
+
+test "controller records are fresh, unique and never inherit local paths" {
+    let local = Roster { rows: [Agent { cwd: "/private", target: Target { pid: 101, id: "%2" } }] }
+    let raw = r#"{"updated_at":100,"agents":[{"id":"a","pane_id":"%2","pane_pid":101,"questions":2,"project":"/private"},{"id":"a"},{"id":"b","pane_id":"%2","pane_pid":303}]}"#
+    let rows = registrations(raw, 105, local)?.rows
+    assert rows.len() == 2 && rows[0].state == "INPUT" && rows[0].target.id == "%2"
+    assert rows[1].target.id.is_empty() && !std.json.encode(rows).contains("/private")
+    assert registrations(raw, 131, local)?.rows.is_empty()
+}

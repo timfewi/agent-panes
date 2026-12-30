@@ -1,0 +1,54 @@
+namespace panes
+
+// In a Kitty overlay, replies and keys share the terminal. Keep one reader
+// while raw mode is active. Preserve input on both sides of a complete reply.
+priv const KITTY_REPLY: str = "\x1bP@kitty-cmd"
+
+priv fn split_reply(raw: [u8], end: u64, mut queued: std.bytes.Bytes) -> Option<str> {
+    let start = std.bytes.find(raw, 0, end, KITTY_REPLY)
+    if start == end || end + 2 > raw.len() { return .None }
+    queued.push_bytes(raw[0..start])
+    queued.push_bytes(raw[end + 2..])
+    let data = std.text.from_utf8_lossy(raw[start + KITTY_REPLY.len()..end])
+    let doc = std.json.Cursor.new(data)
+    if !(doc.bool_or("ok", false) ?? false) { return .Some("") }
+    .Some(doc.str_or("data", "") ?? "")
+}
+
+priv fn overlay_read(target: str, mut poller: std.sys.Poller, mut queued: std.bytes.Bytes)
+    -> Option<str> needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    let request = if target.is_empty() {
+        r#"{"cmd":"ls","version":[0,32,0],"payload":{"all_env_vars":false}}"#
+    } else {
+        if !decimal(target) { return .Some("") }
+        r#"{"cmd":"get-text","version":[0,32,0],"payload":{"match":"id:ID","extent":"screen"}}"#.replace("ID", target)
+    }
+    std.sys.Stdio.write_out("${KITTY_REPLY}${request}\x1b\\")?
+    let packet = std.bytes.Bytes.new()
+    let events = Vec.new<std.sys.PollEvent>()
+    let deadline = ms() + 1800
+    loop {
+        let now = ms()
+        if now >= deadline || packet.len() > 16777216 { return .None }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some((deadline - now) * 1000000))?
+        for event in events {
+            if event.token.raw == 2 || event.hangup || event.error { return .None }
+            if !event.readable { continue }
+            let from = if packet.len() > 0 { packet.len() - 1 } else { 0 }
+            if std.sys.Stdio.read_in(mut packet)? == 0 { return .None }
+            let bytes = packet.view_of()
+            let end = std.bytes.find(bytes, from, bytes.len(), "\x1b\\")
+            if end < bytes.len() {
+                let reply = split_reply(bytes, end, mut queued)
+                if reply.is_some() { return reply }
+            }
+        }
+    }
+}
+
+test "overlay responses preserve keys around the control sequence" {
+    let raw = "j\x1bP@kitty-cmd{\"ok\":true,\"data\":\"hello\"}\x1b\\q"
+    let queue = std.bytes.Bytes.new()
+    assert split_reply(raw, raw.len() - 3, mut queue) == .Some("hello")
+    assert queue.to_str()? == "jq"
+}

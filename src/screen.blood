@@ -1,0 +1,131 @@
+namespace panes
+
+// Every row is laid out in terminal cells, then styled. Truncation only
+// happens at grapheme boundaries, before any ANSI sequences are inserted.
+priv fn prefix(s: str, width: u64) -> str {
+    let i = 0u64
+    let used = 0u64
+    loop {
+        if i >= s.len() { break }
+        let j = std.text.next_grapheme(s, i)
+        let n = std.text.grapheme_width(s[i..j])
+        if used + n > width { break }
+        used = used + n
+        i = j
+    }
+    s[0..i].clone()
+}
+
+priv fn suffix(s: str, width: u64) -> str {
+    let i = s.len()
+    let used = 0u64
+    loop {
+        if i == 0 { break }
+        let j = std.text.prev_grapheme(s, i)
+        let n = std.text.grapheme_width(s[j..i])
+        if used + n > width { break }
+        used = used + n
+        i = j
+    }
+    s[i..].clone()
+}
+
+priv fn fit(s: str, width: u64, ascii: bool) -> str {
+    if width == 0 { return "" }
+    let n = std.text.str_width(s)
+    if n <= width { return "$s${std.text.repeat(" ", width - n)}" }
+    let lhs = (width - 1) / 2
+    let left = prefix(s, lhs)
+    let right = suffix(s, width - 1 - std.text.str_width(left))
+    let dot = if ascii { "~" } else { "…" }
+    let rest = width - 1 - std.text.str_width(left) - std.text.str_width(right)
+    "$left$dot$right${std.text.repeat(" ", rest)}"
+}
+
+priv struct Line {
+    value: str = "",
+    room: u64,
+    color: bool,
+    ascii: bool,
+    highlight: bool = false,
+}
+
+priv fn line(cfg: Config) -> Line {
+    let pad = if cfg.width >= 64 { "  " } else { "" }
+    Line { room: cfg.width - pad.len() * 2, value: pad, color: cfg.color, ascii: cfg.ascii }
+}
+
+priv fn ink(mut l: Line, s: str, color: str) {
+    if l.room == 0 || s.is_empty() { return }
+    let n = std.text.str_width(s)
+    let text = if n > l.room { prefix(s, l.room) } else { s.clone() }
+    if l.color && !color.is_empty() && !l.highlight {
+        l.value.push("\x1b[${color}m$text\x1b[0m")
+    } else { l.value.push(text) }
+    l.room = l.room - std.num.min(n, l.room)
+}
+
+priv fn col(mut l: Line, text: str, size: u64, style: str) {
+    if size == 0 || l.room == 0 { return }
+    let value = fit(text, std.num.min(l.room, size), l.ascii)
+    ink(mut l, value, style)
+}
+
+priv fn icon(cfg: Config, glyph: str, fallback: str) -> str {
+    if cfg.ascii { fallback.clone() } else { glyph.clone() }
+}
+
+priv fn separator(cfg: Config) -> str {
+    let l = line(cfg)
+    let hr = std.text.repeat(icon(cfg, "─", "-"), l.room)
+    ink(mut l, hr, "34")
+    l.value
+}
+
+priv fn state_color(state: str) -> str {
+    match state {
+        "RUNNING" | "DONE" => "32",
+        "ERROR" | "STOPPED" => "31",
+        "INPUT" | "BLOCKED" => "33",
+        "RECENT" | "NEW" => "36",
+        "IDLE" => "34",
+        "SHELL" | "QUIET" => "90",
+        _ => "",
+    }
+}
+
+priv fn state_icon(cfg: Config, state: str) -> str {
+    match state {
+        "RUNNING" => icon(cfg, "", ">"),
+        "DONE" => icon(cfg, "", "+"),
+        "ERROR" | "STOPPED" => icon(cfg, "", "!"),
+        "INPUT" | "BLOCKED" => icon(cfg, "", "?"),
+        "RECENT" => icon(cfg, "", "*"),
+        "NEW" => icon(cfg, "", "*"),
+        "IDLE" | "QUIET" => icon(cfg, "", "-"),
+        _ => icon(cfg, "", "."),
+    }
+}
+
+priv fn banner(cfg: Config, here: Agent) -> str {
+    let l = line(cfg)
+    ink(mut l, " YOU ARE HERE ", "1;30;43")
+    let p = here.place
+    let location = if here.target.index.is_empty() { "" } else { "    pane ${here.target.index}" }
+    let label = if !p.repo.is_empty() { p.repo.clone() } else { short_path(here.cwd, cfg.home) }
+    let room = std.num.max(8, l.room / 3)
+    let folder = icon(cfg, "", "@")
+    let branch = icon(cfg, "", "*")
+    if !label.is_empty() { ink(mut l, "   $folder ${prefix(label, room)}", "1;33") }
+    if !p.tree.is_empty() { ink(mut l, "   ${prefix(p.tree, room)}", "1;32") }
+    if !p.branch.is_empty() { ink(mut l, "   $branch ${prefix(p.branch, room)}", "1;35") }
+    ink(mut l, location, "34")
+    l.value
+}
+
+test "cell fitting preserves wide and combining graphemes" {
+    let phrase = "界/long/🚀/e\u{301}"
+    for i in 0..24 { assert std.text.str_width(fit(phrase, i, false)) == i }
+    assert std.text.str_width(prefix("界aa", 1)) == 0
+    assert std.text.str_width(fit("abc", 11, false)) == 11
+}

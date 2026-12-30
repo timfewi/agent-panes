@@ -1,0 +1,246 @@
+namespace panes
+
+// One worker bounds process fan-out. Coalesce queued reads on fast navigation.
+// Generation numbers prevent the result for an old selection reaching the UI.
+priv fn preview_worker(cfg: Config, input: std.sync.Channel<Query>, replies: std.sync.Channel<Answer>)
+    needs { std.sys.Process, Cancellation, std.sys.Fs, std.sys.Clock } {
+    loop {
+        let .Ok(requested) = try input.recv() else { break }
+        let job = move requested
+        loop {
+            let .Ok(newer) = input.try_recv() else { break }
+            job = move newer
+        }
+        if input.is_closed() { break }
+        let data = get_preview(cfg, job)
+        let _ = replies.try_send(Answer { serial: job.serial, content: move data })
+    }
+}
+
+// A tmux server may be busy. Keep its periodic queries off the input
+// thread. Kitty's control protocol shares the TTY with keyboard input.
+priv fn scan_worker(cfg: Config, jobs: std.sync.Channel<Scan>, results: std.sync.Channel<Found>,
+                    rosters: std.sync.Channel<Roster>)
+    needs { std.sys.Process, Cancellation, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks } {
+    if cfg.demo || (cfg.mode != "repos" && cfg.backend == "kitty") { return }
+    loop {
+        let .Ok(job) = try jobs.recv() else { break }
+        if jobs.is_closed() { return }
+        if cfg.mode == "repos" { repo_scan(cfg, job, jobs, results) }
+        else { let _ = rosters.try_send(discover(cfg)) }
+    }
+}
+
+priv fn clear_preview(mut v: View) {
+    v.serial = v.serial + 1
+    v.scroll = 0
+    v.preview = Preview { summary: "Reading working tree..." }
+}
+
+priv fn change_selection(mut v: View, key: str, cwd: str) -> bool {
+    let a = current(v)
+    if identity(a) == key && a.cwd == cwd { return false }
+    v.patch = false
+    v.paused = false
+    v.details = false
+    clear_preview(mut v)
+    true
+}
+
+priv fn execute(cfg: Config, a: Agent, action: str) -> bool
+    needs { std.sys.Process, Cancellation, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if cfg.demo || (a.target.id.is_empty() && cfg.mode != "repos") { return false }
+    if cfg.mode == "repos" { return launch_repo(cfg, a.cwd, action == "lazygit") }
+    focus(cfg, identity(a))
+}
+
+priv fn event_loop(settings: Config, move initial: Roster, fd: std.os.Fd, watch: std.sys.SignalWatcher,
+                   scans: std.sync.Channel<Scan>, found: std.sync.Channel<Found>, rosters: std.sync.Channel<Roster>,
+                   input: std.sync.Channel<Query>, replies: std.sync.Channel<Answer>)
+    needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Tty, std.sys.Signals,
+            std.sys.Stdio, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+    let cfg = settings.clone()
+    let v = View { roster: move initial }
+    refilter(mut v)
+    clear_preview(mut v)
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let interest = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 1 }, interest)?
+    if std.sys.Signals.poll_fd(watch) is .Some(sigfd) {
+        std.sys.Poll.register_fd(mut poller, sigfd, std.sys.Token { raw: 2 }, interest)?
+    }
+    let events = Vec.new<std.sys.PollEvent>()
+    let previous = Vec.new<str>()
+    let buffer = KeyBuffer {}
+    let queued = std.bytes.Bytes.new()
+    let repos = cfg.mode == "repos" && !cfg.demo
+    let generation = 0u64
+    let scanning = false
+    let refreshing = false
+    let refresh = if repos { 0u64 } else { ms() + 1000 }
+    let preview_at = 0u64
+    let pending = false
+    let dirty = true
+    loop {
+        if std.sys.Signals.try_recv(watch)?.is_some() { break }
+        let now = ms()
+        if dimensions(mut cfg, fd)? { previous.clear(); dirty = true }
+        if repos && refresh == 0 {
+            generation = generation + 1
+            let _ = scans.try_send(Scan { generation, here: v.roster.here.place.root.clone() })
+            v.roster.rows.clear()
+            v.roster.notice = "Scanning repositories..."
+            refilter(mut v)
+            clear_preview(mut v)
+            pending = false
+            scanning = true
+            refresh = std.u64.MAX
+            dirty = true
+        }
+        if scanning {
+            let before = v.roster.rows.len()
+            loop {
+                let .Ok(result) = found.try_recv() else { break }
+                if result.generation != generation { continue }
+                if result.done {
+                    scanning = false
+                    v.roster.notice = result.message.clone()
+                    if v.roster.rows.is_empty() && v.roster.notice.is_empty() {
+                        v.roster.notice = "No matching repositories. Use --all to include clean checkouts."
+                    }
+                    dirty = true
+                    break
+                }
+                v.roster.rows.push(result.row.clone())
+            }
+            if before != v.roster.rows.len() {
+                filter_rows(mut v, "")
+                dirty = true
+            }
+        }
+        if now >= refresh && !refreshing {
+            if !cfg.demo {
+                if cfg.overlay {
+                    let .Some(raw) = overlay_read("", mut poller, mut queued)? else { return }
+                    let local = kitty_rows(raw, cfg) ?? Roster { notice: "Kitty window list unavailable" }
+                    let _ = rosters.try_send(enrich(cfg, move local, false))
+                } else if cfg.backend == "kitty" { let _ = rosters.try_send(discover(cfg)) }
+                else { let _ = scans.try_send(Scan { generation, here: "" }) }
+                refreshing = true
+            }
+            refresh = now + 1000
+            dirty = true
+        }
+        if refreshing {
+            if rosters.try_recv() is .Ok(fresh) {
+                refreshing = false
+                if fresh.notice.is_empty() {
+                    let old = current(v)
+                    update_rows(mut v, move fresh)
+                    if change_selection(mut v, identity(old), old.cwd) {
+                        preview_at = 0
+                        pending = false
+                    }
+                } else { v.roster.notice = fresh.notice.clone() }
+                dirty = true
+            }
+        }
+        loop {
+            let .Ok(reply) = replies.try_recv() else { break }
+            if reply.serial == v.serial {
+                if !v.paused { v.preview = reply.content.clone() }
+                pending = false
+                dirty = true
+            }
+        }
+        if !v.indices.is_empty() && !v.hidden && !v.paused && now >= preview_at {
+            let job = request(v, cfg)
+            if job.screen && cfg.backend == "kitty" {
+                if cfg.overlay && !cfg.demo {
+                    let .Some(raw) = overlay_read(job.target.id, mut poller, mut queued)? else { return }
+                    v.preview = screen_preview(raw)
+                } else { v.preview = get_preview(cfg, job) }
+                dirty = true
+            } else {
+                let _ = input.try_send(move job)
+                pending = true
+            }
+            preview_at = now + if cfg.mode == "open" { 250 } else { 3000 }
+        }
+        if dirty {
+            let rows = frame(cfg, mut v, wall())
+            paint(rows, previous)?
+            previous = move rows
+            dirty = false
+        }
+        let waiting = !buffer.pending.is_empty()
+        let delay = if waiting { 24u64 } else if pending || scanning || refreshing { 12u64 } else { 100u64 }
+        let flush = false
+        if queued.len() == 0 {
+            let n = std.sys.Poll.wait(mut poller, mut events, .Some(delay * 1000000))?
+            if n == 0 && !waiting { continue }
+            flush = n == 0
+            for event in events {
+                if event.token.raw == 2 || event.hangup || event.error { return }
+                if event.readable && std.sys.Stdio.read_in(mut queued)? == 0 { return }
+            }
+        }
+        let actions = keys(mut buffer, queued.view_of(), flush)
+        queued.clear()
+        for key in actions {
+            let old = current(v)
+            let patch = v.patch
+            let hidden = v.hidden
+            let paused = v.paused
+            let action = keypress(mut v, key, cfg.mode)
+            if action == "quit" { return }
+            if action == "refresh" { refresh = 0; preview_at = 0 }
+            if action == "jump" || action == "lazygit" {
+                if execute(cfg, current(v), action) { return }
+                v.message = if cfg.demo { "Demo only" } else { "Target unavailable. Press Ctrl-R to refresh." }
+            }
+            if change_selection(mut v, identity(old), old.cwd) { preview_at = 0; pending = false }
+            else if patch != v.patch || hidden != v.hidden {
+                clear_preview(mut v)
+                preview_at = 0
+                pending = false
+            }
+            if paused && !v.paused { preview_at = 0 }
+            dirty = true
+        }
+    }
+}
+
+priv fn run_ui(cfg: Config, move roster: Roster)
+    needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Tty, std.sys.Signals,
+            std.sys.Stdio, std.sys.Random, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move fd) }
+    let watch = std.sys.Signals.open([.Int, .Hup, .Quit, .Term])?
+    defer { std.sys.Signals.close(move watch) ?? () }
+    let mode = std.sys.Tty.raw_mode(fd)?
+    defer { std.sys.Tty.restore(fd, mode) ?? () }
+    std.sys.Stdio.write_out("\x1b[?1049h\x1b[?25l\x1b[?2004h")?
+    defer { std.sys.Stdio.write_out("\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l") ?? () }
+    let input = std.sync.Channel.unbounded<Query>()
+    let replies = std.sync.Channel.unbounded<Answer>()
+    defer std.sync.Channel.release(move input)
+    defer std.sync.Channel.release(move replies)
+    let scans = std.sync.Channel.unbounded<Scan>()
+    let found = std.sync.Channel.unbounded<Found>()
+    let rosters = std.sync.Channel.unbounded<Roster>()
+    defer std.sync.Channel.release(move rosters)
+    defer std.sync.Channel.release(move scans)
+    defer std.sync.Channel.release(move found)
+    scope {
+        let scanner = fork { provide { ScanQueue(scans) } { scan_worker(cfg, scans, found, rosters) } }
+        let worker = fork { provide { PreviewQueue(input) } { preview_worker(cfg, input, replies) } }
+        let result = try event_loop(cfg, move roster, fd, watch, scans, found, rosters, input, replies)
+        std.sync.Channel.close(scans)
+        std.sync.Channel.close(input)
+        std.tasks.Task.join_ok(move scanner)
+        std.tasks.Task.join_ok(move worker)
+        result?
+    }
+}

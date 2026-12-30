@@ -1,0 +1,7 @@
+.blood/
+.blood-*/
+build/
+target/
+result
+result-*
+__pycache__/

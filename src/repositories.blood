@@ -1,0 +1,140 @@
+namespace panes
+
+priv struct Found {
+    generation: u64,
+    row: Agent = Agent {},
+    done: bool = false,
+    message: str = "",
+}
+
+priv struct Scan {
+    generation: u64,
+    here: str,
+}
+
+priv fn scan_paths(root: str, here: str, stop: std.sync.Channel<Scan>) -> Vec<str> needs { std.sys.Fs } {
+    let found = Vec.new<str>()
+    let level: Vec<str> = [root.clone()]
+    let visited = 0u64
+    for depth in 0..7 {
+        let next = Vec.new<str>()
+        for dir in level {
+            if stop.is_closed() || stop.len() > 0 { return [] }
+            if visited >= 30000 { break }
+            visited = visited + 1
+            let entries = std.sys.Fs.list(dir) ?? []
+            for entry in entries {
+                let name = entry.name
+                if name == ".git" {
+                    if dir != here && (entry.kind == .Dir || entry.kind == .File) { found.push(dir.clone()) }
+                    continue
+                }
+                if entry.kind != .Dir || depth == 6 || next.len() >= 30000 { continue }
+                if matches(["node_modules", ".direnv", ".devenv", "target", "vendor", ".venv", ".cache", "__pycache__"], name) { continue }
+                // Refuse ambiguous, non-displayable directory names for launches.
+                if clean(name) == name { next.push(child(dir, name)) }
+            }
+        }
+        level = move next
+        if level.is_empty() || visited >= 30000 { break }
+    }
+    found.sort()
+    found
+}
+
+priv fn repo_row(cfg: Config, path: str, pinned: bool) -> Option<Agent>
+    needs { std.sys.Process, Cancellation, std.sys.Fs, std.sys.Clock } {
+    let root = std.sys.Fs.resolve(path) ?? ""
+    if root != path || !below(root, cfg.root) { return .None }
+    let p = place(root)
+    if p.root != root { return .None }
+    let row = Agent { cwd: root.clone(), place: p.clone() }
+    let g = Git { root: root.clone(), env: cfg.git_env.clone(), deadline: ms() + 500 }
+    if prepare(mut g) {
+        let result = git(g, ["status", "--porcelain=v1", "--no-renames", "--branch", "--ignore-submodules=dirty", "-z"])
+        if result.code == 0 {
+            let info = file_list(result.text, Map.new<str, str>())
+            if info.files.is_empty() && !pinned && !cfg.all_repos { return .None }
+            row.state = if info.files.is_empty() { "CLEAN" } else { "CHANGED" }
+            row.counts = info.counts
+        }
+    }
+    .Some(move row)
+}
+
+// Send the current checkout first, then stream changes from at most four Git readers.
+priv fn repo_scan(cfg: Config, job: Scan, stop: std.sync.Channel<Scan>, results: std.sync.Channel<Found>)
+    needs { std.sys.Process, Cancellation, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let id = job.generation
+    if !cfg.root.starts_with("/") || !(std.sys.Fs.exists(cfg.root) ?? false) {
+        let _ = results.try_send(Found { generation: id, done: true, message: "Repository root missing. Set --root." })
+        return
+    }
+    if !job.here.is_empty() {
+        if repo_row(cfg, job.here, true) is .Some(row) {
+            let _ = results.try_send(Found { generation: id, row })
+        }
+    }
+    let paths = scan_paths(cfg.root, job.here, stop)
+    let _ = std.tasks.for_n_bounded(paths.len(), 4, { i =>
+        if !stop.is_closed() && stop.len() == 0 {
+            if repo_row(cfg, paths[i], false) is .Some(row) {
+                let _ = results.try_send(Found { generation: id, row })
+            }
+        }
+        true
+    })
+    let _ = results.try_send(Found { generation: id, done: true })
+}
+
+priv fn repo_snapshot(cfg: Config, here: Agent) -> Roster
+    needs { std.sys.Process, Cancellation, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let jobs = std.sync.Channel.unbounded<Scan>()
+    defer std.sync.Channel.release(move jobs)
+    let results = std.sync.Channel.unbounded<Found>()
+    defer std.sync.Channel.release(move results)
+    let roster = Roster { source: "Git", here: here.clone() }
+    repo_scan(cfg, Scan { generation: 1, here: here.place.root.clone() }, jobs, results)
+    loop {
+        let .Ok(result) = results.try_recv() else { break }
+        if result.done { roster.notice = result.message.clone(); break }
+        roster.rows.push(result.row.clone())
+    }
+    roster
+}
+
+// tmux expands formats even when -c is passed as one literal argv item.
+// Runs of '#' before '[' are already literal. A slash protects a final ';'.
+priv fn tmux_directory(path: str) -> str {
+    let out = ""
+    let hashes = 0u64
+    for c in path.chars() {
+        if c == 35 { hashes = hashes + 1; continue }
+        if hashes > 0 {
+            out.push(std.text.repeat(if c == 91 { "#" } else { "##" }, hashes))
+            hashes = 0
+        }
+        std.text.push_scalar(mut out, c)
+    }
+    out.push(std.text.repeat("##", hashes))
+    out.push("/")
+    out
+}
+
+priv fn launch_repo(cfg: Config, path: str, lazygit: bool) -> bool needs { std.sys.Process, Cancellation, std.sys.Fs, std.sys.Clock } {
+    let resolved = std.sys.Fs.resolve(path) ?? ""
+    if path.is_empty() || path != resolved || !below(resolved, cfg.root) || place(resolved).root != path { return false }
+    if cfg.backend == "kitty" {
+        let args: Vec<str> = ["@", "launch", "--type=tab", "--cwd", resolved.clone()]
+        if lazygit { args.push("lazygit") }
+        return kitten(args, 4096).code == 0
+    }
+    let args: Vec<str> = ["new-window", "-c", tmux_directory(path)]
+    if !cfg.session.is_empty() { args.push("-t"); args.push("${cfg.session}:") }
+    if lazygit { args.push("lazygit") }
+    run("tmux", move args, 1200, 4096).code == 0
+}
+
+test "tmux expansions and trailing semicolons are literal directory names" {
+    assert tmux_directory("/a/#{pane_id}/##[test]/foo;") == "/a/##{pane_id}/##[test]/foo;/"
+}

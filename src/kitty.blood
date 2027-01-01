@@ -109,5 +109,5 @@ priv fn kitten(args: Vec<str>, cap: u64) -> Capture needs { std.sys.Process, Can
     let cmd = std.sys.command("kitten")
     cmd.args = args.clone()
     cmd.timeout_ns = 1800000000
-    capture(cmd, cap, false)
+    capture(cmd, cap, false, .Null)
 }

@@ -1,8 +1,8 @@
 namespace panes
 
 priv struct Change {
-    code: str,
-    path: str,
+    code: str = "",
+    path: str = "",
     stats: str = "—",
 }
 
@@ -12,11 +12,21 @@ priv struct Preview {
     head: str = "",
     files: Vec<Change> = [],
     lines: Vec<str> = [],
+    valid: bool = false,
+    diff: Vec<DiffRow> = [],
+    cut: bool = false,
+    opened: str = "",
+    contents: Vec<DiffRow> = [],
+    view: str = "",
+    range: str = "",
+    base: Base = Base {},
 }
 
 priv struct Query {
     path: str,
-    patch: bool,
+    file: str = "",
+    reveal: bool = false,
+    compare: str = "",
     serial: u64,
     screen: bool = false,
     target: Target = Target {},
@@ -32,6 +42,7 @@ priv struct Git {
     deadline: u64,
     env: Vec<str>,
     settings: Vec<str> = [],
+    errors: std.sys.Stream = .Null,
 }
 
 priv fn git(g: Git, move args: Vec<str>) -> Capture needs { std.sys.Process, Cancellation, std.sys.Clock } {
@@ -48,7 +59,7 @@ priv fn git(g: Git, move args: Vec<str>) -> Capture needs { std.sys.Process, Can
         cmd.args.push(setting.clone())
     }
     for arg in move args { cmd.args.push(move arg) }
-    capture(cmd, 524288, true)
+    capture(cmd, 524288, true, g.errors)
 }
 
 // Git runs clean and process filters even for a status read. Disable those
@@ -65,6 +76,10 @@ priv fn prepare(mut g: Git) -> bool needs { std.sys.Process, Cancellation, std.s
     top.code == 0 && top.text == "${g.root}\n"
 }
 
+priv fn status_args(untracked: str) -> Vec<str> {
+    ["status", "--porcelain=v1", "--no-renames", "--branch", "--ignore-submodules=dirty", untracked.clone(), "-z"]
+}
+
 priv fn stats(raw: str) -> Map<str, str> {
     let counts = Map.new<str, str>()
     for line in raw.split("\x00") {
@@ -79,7 +94,7 @@ priv fn stats(raw: str) -> Map<str, str> {
 }
 
 priv fn file_list(raw: str, counts: Map<str, str>) -> Preview {
-    let p = Preview {}
+    let p = Preview { valid: true }
     let staged = 0u64
     let edited = 0u64
     let fresh = 0u64
@@ -109,58 +124,132 @@ priv fn diff_args() -> Vec<str> {
     ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "--ignore-submodules=dirty"]
 }
 
-priv fn add_patch(mut p: Preview, g: Git, staged: bool) needs { std.sys.Process, Cancellation, std.sys.Clock } {
+priv fn add_patch(mut p: Preview, g: Git, area: str, select: Vec<str>, path: str) needs { std.sys.Process, Cancellation, std.sys.Clock } {
     let args = diff_args()
-    args.push("--unified=2")
-    if staged { args.push("--cached") }
+    for option in ["--unified=3", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short"] { args.push(option.clone()) }
+    for option in select { args.push(option.clone()) }
     args.push("--")
+    if !path.is_empty() { args.push(path.clone()) }
     let result = git(g, move args)
-    let heading = if staged { "STAGED" } else { "EDITED" }
-    if result.code != 0 { p.lines.push("$heading    Diff unavailable, too large or timed out"); return }
-    if result.text.is_empty() { return }
-    p.lines.push(heading.clone())
-    let n = 0u64
-    for row in result.text.lines() {
-        if n == 500 { p.lines.push("Preview truncated at 500 lines"); break }
-        let end = row.floor_char_boundary(std.num.min(2048, row.len()))
-        p.lines.push(clean(row[0..end].clone().replace("\t", "    ")))
-        n = n + 1
+    let whole = !result.limited
+    let end = if whole { result.text.len() } else { std.text.rfind(result.text, "\n") ?? 0 }
+    let text = result.text[0..end].clone()
+    if text.is_empty() {
+        if result.code != 0 || !whole {
+            p.cut = true
+            p.diff.push(DiffRow { kind: .Note, text: "Diff of $area changes unavailable, too large or timed out" })
+        }
+        return
+    }
+    if !parse_diff(text, area, 10000, mut p.diff) || !whole {
+        p.cut = true
+        // The last file is incomplete. Its totals are still in the file list.
+        for i in 0..p.diff.len() {
+            let row = p.diff.len() - 1 - i
+            if p.diff[row].kind == .File { p.diff[row].added = 0; p.diff[row].removed = 0; break }
+        }
+        p.diff.push(DiffRow { kind: .Note, text: if path.is_empty() { "Diff truncated. Open a file to see its changes." } else { "Diff truncated" } })
     }
 }
 
-priv fn changes(cfg: Config, path: str, patch: bool) -> Preview needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs } {
-    if path.is_empty() { return Preview { summary: "No local working directory" } }
-    let cwd = std.sys.Fs.resolve(path) ?? ""
+priv fn add_patches(mut p: Preview, g: Git, path: str) needs { std.sys.Process, Cancellation, std.sys.Clock } {
+    let staged = false
+    let edited = false
+    for f in p.files {
+        if f.code == "??" || (!path.is_empty() && f.path != path) { continue }
+        if f.code.byte(0) != 32 { staged = true }
+        if f.code.byte(1) != 32 { edited = true }
+    }
+    if edited { add_patch(mut p, g, "edited", [], path) }
+    if staged { add_patch(mut p, g, "staged", ["--cached"], path) }
+}
+
+// Read a new file only after the user has opened it. A link is never followed.
+priv fn new_file(path: str) -> Vec<DiffRow> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .File { return [DiffRow { kind: .Note, text: "Not a regular file" }] }
+    if info.len == 0 { return [DiffRow { kind: .Note, text: "Empty file" }] }
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, std.num.min(info.len, 262144), mut bytes)?
+    for b in bytes.view_of() { if b == 0 { return [DiffRow { kind: .Note, text: "Binary file" }] } }
+    let rows: Vec<DiffRow> = [DiffRow { kind: .File, text: "", label: "new" }]
+    for row in std.text.from_utf8_lossy(bytes.view_of()).lines() {
+        rows.push(DiffRow { kind: .Added, text: content(row, 0), number: rows.len() })
+    }
+    rows[0].added = rows.len() - 1
+    if info.len > 262144 { rows.push(DiffRow { kind: .Note, text: "File truncated at 256 KiB" }) }
+    rows
+}
+
+priv fn open_change(mut p: Preview, g: Git, q: Query) needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs } {
+    for f in p.files {
+        if f.path != q.file { continue }
+        if f.code != "??" {
+            if !p.cut { return }
+            let single = Preview { files: p.files.clone() }
+            if p.range.is_empty() { add_patches(mut single, g, q.file) }
+            else { add_patch(mut single, g, "committed", [p.range.clone()], q.file) }
+            p.contents = single.diff.clone()
+        } else if q.reveal {
+            p.contents = new_file(child(g.root, q.file)) ?? [DiffRow { kind: .Note, text: "Cannot read this file" }]
+            if p.contents[0].kind == .File { p.contents[0].text = q.file.clone() }
+        } else { return }
+        p.opened = q.file.clone()
+        return
+    }
+}
+
+priv fn changes(cfg: Config, q: Query) -> Preview needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs } {
+    if q.path.is_empty() { return Preview { summary: "No local working directory" } }
+    let cwd = std.sys.Fs.resolve(q.path) ?? ""
+    if cwd.is_empty() || !(std.sys.Fs.exists(cwd) ?? false) { return Preview { summary: "Working directory no longer exists" } }
     if !below(cwd, cfg.root) { return Preview { summary: "Outside the code root. Set --root to include this directory." } }
     let checkout = place(cwd)
     if checkout.root.is_empty() { return Preview { summary: "No Git repository" } }
     if !below(checkout.root, cfg.root) { return Preview { summary: "Checkout outside the code root" } }
     let g = Git { root: checkout.root.clone(), env: cfg.git_env.clone(), deadline: ms() + 1500 }
     if !prepare(mut g) { return Preview { summary: "Cannot verify Git checkout" } }
-    let result = git(g, ["status", "--porcelain=v1", "--no-renames", "--branch", "--ignore-submodules=dirty", "-z"])
+    let result = git(g, status_args("--untracked-files=all"))
+    // A large generated directory can exceed the limit. Name it instead.
+    if result.limited { result = git(g, status_args("--untracked-files=normal")) }
     if result.limited { return Preview { summary: "Git status too large or timed out" } }
     if result.code != 0 { return Preview { summary: "Git status unavailable" } }
     let counts = Map.new<str, str>()
-    if !patch {
-        let n = result.text.split("\x00").len()
-        if n > 2 && n <= 202 {
-            let args = diff_args()
-            args.push("--numstat")
-            args.push("-z")
-            args.push("HEAD")
-            args.push("--")
-            let delta = git(g, move args)
-            if delta.code == 0 { counts = stats(delta.text) }
-        }
+    let n = result.text.split("\x00").len()
+    if n > 2 && n <= 202 {
+        let args = diff_args()
+        args.push("--numstat")
+        args.push("-z")
+        args.push("HEAD")
+        args.push("--")
+        let delta = git(g, move args)
+        if delta.code == 0 { counts = stats(delta.text) }
     }
     let p = file_list(result.text, counts)
-    if patch && !p.files.is_empty() {
-        add_patch(mut p, g, false)
-        add_patch(mut p, g, true)
+    // Counting commits can be slow in a large history. Keep time for the diff.
+    let quick = g.clone()
+    quick.deadline = std.num.min(g.deadline, ms() + 500)
+    let base = find_base(quick, checkout)
+    p.base = base.clone()
+    // An agent that has committed everything leaves a clean working tree.
+    if base.ahead > 0 && (q.compare == "branch" || (q.compare.is_empty() && p.files.is_empty())) {
+        branch_changes(mut p, g, base)
+    } else {
+        if base.ahead > 0 { p.summary = "${p.summary}    ${ahead(base)}" }
+        else if q.compare == "branch" {
+            p.summary = "${p.summary}    ${if base.name.is_empty() { "No main branch to compare with" } else { "No commits ahead of ${base.name}" }}"
+        }
+        add_patches(mut p, g, "")
         for f in p.files {
-            if f.code == "??" { p.lines.push("Untracked files listed by name only"); break }
+            if f.code == "??" {
+                p.diff.push(DiffRow { kind: .Note, text: "New files are listed by name. Open one from the file list to read it." })
+                break
+            }
         }
     }
+    if !q.file.is_empty() { open_change(mut p, g, q) }
     p
 }
 

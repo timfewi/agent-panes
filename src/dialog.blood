@@ -1,0 +1,49 @@
+namespace panes
+
+// A dialog keeps its vital rows on every terminal size. Others are dropped
+// when the frame is too short.
+priv struct DialogRow {
+    text: str = "",
+    color: str = "",
+    vital: bool = false,
+}
+
+priv fn dialog_edge(cfg: Config, top: bool, border: str, size: u64) -> str {
+    let l = line(cfg)
+    ink(mut l, std.text.repeat(" ", (l.room - size) / 2), "")
+    let left = if top { icon(cfg, "╭", "+") } else { icon(cfg, "╰", "+") }
+    let right = if top { icon(cfg, "╮", "+") } else { icon(cfg, "╯", "+") }
+    ink(mut l, "$left${std.text.repeat(icon(cfg, "─", "-"), size - 2)}$right", border)
+    l.value
+}
+
+// Replace whole rows in the middle of the frame.
+priv fn draw_dialog(cfg: Config, rows: Vec<DialogRow>, border: str, mut out: Vec<str>) {
+    let room = line(cfg).room
+    let small = cfg.height < 16 || room < 40
+    let vital = 0u64
+    for row in rows { if row.vital { vital = vital + 1 } }
+    let spare = if small || out.len() < vital + 4 { 0 } else { out.len() - vital - 4 }
+    let box = Vec.new<str>()
+    let size = std.num.min(room, 84)
+    let edge = icon(cfg, "│", "|")
+    if !small { box.push(dialog_edge(cfg, true, border, size)) }
+    for row in rows {
+        if !row.vital {
+            if spare == 0 { continue }
+            spare = spare - 1
+        }
+        let l = line(cfg)
+        if small { ink(mut l, clip(row.text, room, cfg.ascii), row.color) }
+        else {
+            ink(mut l, std.text.repeat(" ", (l.room - size) / 2), "")
+            ink(mut l, "$edge  ", border)
+            col(mut l, clip(row.text, size - 6, cfg.ascii), size - 6, row.color)
+            ink(mut l, "  $edge", border)
+        }
+        box.push(l.value)
+    }
+    if !small { box.push(dialog_edge(cfg, false, border, size)) }
+    let top = if out.len() > box.len() { (out.len() - box.len()) / 2 } else { 0 }
+    for i in 0..std.num.min(box.len(), out.len()) { out[top + i] = box[i].clone() }
+}

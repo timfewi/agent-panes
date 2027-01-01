@@ -63,6 +63,9 @@ priv struct Config {
     controller: str = "",
     names: Vec<str> = [],
     git_env: Vec<str> = [],
+    user_env: Vec<str> = [],
+    path: str = "",
+    editor: str = "",
     ascii: bool = false,
     color: bool = true,
     json: bool = false,
@@ -94,8 +97,12 @@ priv fn config() -> Config needs { std.sys.Env } {
     let root = std.sys.Env.var("AGENT_PANES_ROOT") ?? child(home, "code")
     let claude = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? child(home, ".claude")
     let controller = env("AGENT_PANES_CONTROLLER")
+    // Git redirections of the calling shell belong to a different checkout.
+    let user_env = Vec.new<str>()
+    for pair in std.sys.Env.vars() { if !pair.0.starts_with("GIT_") { user_env.push("${pair.0}=${pair.1}") } }
     Config {
-        backend, home, root, claude, controller,
+        backend, home, root, claude, controller, user_env, path: path.clone(),
+        editor: std.sys.Env.var_non_empty("VISUAL") ?? env("EDITOR"),
         names: agent_names(env("AGENT_PANES_AGENTS")),
         read_activity: env("AGENT_PANES_ACTIVITY") != "0",
         color: env("NO_COLOR").is_empty(),

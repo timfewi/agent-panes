@@ -1,31 +1,36 @@
 namespace panes
 
-priv fn file_row(cfg: Config, change: Change, details: bool) -> str {
-    let l = line(cfg)
-    let code = change.code
-    let color = if code.contains("U") || code == "DD" || code == "AA" { "31" }
-                else if code.byte(1) != 32 { "33" } else { "32" }
-    let marker = icon(cfg, "·", ".")
-    let x = if code.byte(0) == 32 { marker.clone() } else { code[0..1].clone() }
-    let y = if code.byte(1) == 32 { marker.clone() } else { code[1..2].clone() }
-    let stats = if change.stats == "—" && cfg.ascii { "-" } else { change.stats.clone() }
-    let glyph = icon(cfg, "", "-")
-    let path = if details { change.path.clone() } else { leaf(change.path) }
-    ink(mut l, "     $x      $y    ", color)
-    col(mut l, stats, 14, color)
-    ink(mut l, " $glyph  $path", color)
-    l.value
+priv fn change_color(code: str) -> str {
+    if code.contains("U") || code == "DD" || code == "AA" { "31" }
+    else if code.byte(1) != 32 { "33" } else { "32" }
 }
 
-priv fn patch_row(cfg: Config, s: str, screen: bool) -> str {
+// State, name and directory on the left, line counts on the right.
+priv fn file_cell(cfg: Config, change: Change, size: u64, mut l: Line) {
+    let target = l.room - std.num.min(size, l.room)
+    let blank = icon(cfg, "·", ".")
+    let code = change.code.replace(" ", blank)
+    ink(mut l, " $code  ", change_color(change.code))
+    let stats = if change.stats == "—" { "" } else { change.stats.clone() }
+    let tail = std.text.str_width(stats) + 2
+    let room = if l.room > target + tail { l.room - target - tail } else { 0 }
+    let name = leaf(change.path)
+    let dir = parent(change.path)
+    let width = std.text.str_width(name)
+    if width + 4 >= room || dir.is_empty() { col(mut l, name, room, "") }
+    else {
+        ink(mut l, name, "")
+        col(mut l, "  $dir", room - width, "90")
+    }
+    let parts = stats.split(" ")
+    ink(mut l, " ${parts[0]}", if parts.len() > 1 { "32" } else { "90" })
+    if parts.len() > 1 { ink(mut l, " ${parts[1]}", "31") }
+    if l.room > target { ink(mut l, std.text.repeat(" ", l.room - target), "") }
+}
+
+priv fn screen_row(cfg: Config, s: str) -> str {
     let l = line(cfg)
-    let color = if screen { "" }
-                else if s == "STAGED" || s == "EDITED" { "1;36" }
-                else if s.starts_with("@@") { "34" }
-                else if s.starts_with("+") { "32" }
-                else if s.starts_with("-") { "31" }
-                else { "" }
-    ink(mut l, s, color)
+    ink(mut l, s, "")
     l.value
 }
 
@@ -64,40 +69,102 @@ priv fn controller_preview(cfg: Config, a: Agent, details: bool, mut out: Vec<st
     }
 }
 
-priv fn preview_rows(cfg: Config, mut v: View, mut out: Vec<str>, limit: u64) {
-    let a = current(v)
-    out.push(separator(cfg))
-    if !a.registration.is_empty() { controller_preview(cfg, a, v.details, mut out); return }
-    let dir = line(cfg)
-    let folder = icon(cfg, "", "@")
-    ink(mut dir, "$folder  ", "34")
-    let room = dir.room
-    col(mut dir, clean(a.cwd), room, "1;34")
-    out.push(dir.value)
-    out.push(heading(cfg, a, v))
-    if v.details {
-        let details = line(cfg)
-        let t = a.target
-        ink(mut details, "${t.workspace}  ${t.index}  ${t.id}    ${v.preview.head}", "35")
-        out.push(details.value)
+// Show files beside the diff when both fit. Reading a diff uses the full width.
+priv fn sidebar(cfg: Config, v: View) -> u64 {
+    let room = line(cfg).room
+    if v.focus == "diff" || v.preview.files.is_empty() { return 0 }
+    if room >= 96 { return if v.patch { 0 } else { std.num.clamp(room / 3, 34, 56) } }
+    if v.focus == "files" || !v.patch { room } else { 0 }
+}
+
+priv fn panel_title(text: str, focused: bool, mut l: Line) {
+    ink(mut l, " $text ", if focused { "1;30;46" } else { "1;36" })
+}
+
+priv fn files_title(v: View, size: u64, mut l: Line) {
+    let target = l.room - size
+    let focused = v.focus == "files"
+    let place = if focused && !v.files.is_empty() { "${v.file_cursor + 1}/" } else { "" }
+    panel_title("FILES $place${v.files.len()}", focused, mut l)
+    if !v.file_search.is_empty() && l.room > target { ink(mut l, prefix("  /${v.file_search}", l.room - target), "34") }
+    if l.room > target { ink(mut l, std.text.repeat(" ", l.room - target), "") }
+}
+
+priv fn change_rows(cfg: Config, mut v: View, mut out: Vec<str>, limit: u64) {
+    let side = sidebar(cfg, v)
+    let whole = side == line(cfg).room
+    let rows = if whole { Vec.new<DiffRow>() } else { shown_diff(v) }
+    let total = if whole { v.files.len() } else { rows.len() }
+    v.page = limit - out.len() - 1
+    let last = if total > v.page { total - v.page } else { 0 }
+    if !whole || v.focus == "list" { v.scroll = std.num.min(v.scroll, last) }
+    let bar = icon(cfg, "│", "|")
+    let head = line(cfg)
+    if side > 0 { files_title(v, side, mut head) }
+    if !whole {
+        if side > 0 { ink(mut head, "$bar ", "90") }
+        panel_title("DIFF", v.focus == "diff", mut head)
+        if v.preview.view == "branch" { ink(mut head, "  against ${v.preview.base.name}", "35") }
+        let name = open_file(v).path
+        if !name.is_empty() && side == 0 { ink(mut head, "  $name", "1;36") }
+        if total > 0 { ink(mut head, "  ${v.scroll + 1}-${std.num.min(total, v.scroll + v.page)}/$total", "34") }
     }
-    if out.len() + 1 >= limit { return }
-    let screen = cfg.mode == "open"
-    let text = screen || v.patch
-    let total = if text { v.preview.lines.len() } else { v.preview.files.len() }
+    out.push(head.value)
+    // Keep the selected file visible. Without focus the list follows the scroll position.
+    let offset = if v.focus == "files" { if v.file_cursor >= v.page { v.file_cursor + 1 - v.page } else { 0 } }
+                 else if whole { v.scroll } else { 0 }
+    for i in 0..v.page {
+        if offset + i >= v.files.len() && (whole || v.scroll + i >= rows.len()) && !(i == 0 && v.files.is_empty()) { break }
+        let l = line(cfg)
+        if side > 0 {
+            if offset + i < v.files.len() {
+                let chosen = v.focus == "files" && offset + i == v.file_cursor
+                if chosen && l.color { l.value.push("\x1b[30;46m"); l.highlight = true }
+                file_cell(cfg, v.preview.files[v.files[offset + i]], side, mut l)
+                if l.highlight { l.value.push("\x1b[0m"); l.highlight = false }
+            } else { col(mut l, if i == 0 && v.files.is_empty() { "  No matching files" } else { "" }, side, "33") }
+            if !whole { ink(mut l, "$bar ", "90") }
+        }
+        if !whole && v.scroll + i < rows.len() { diff_cell(cfg, rows[v.scroll + i], mut l) }
+        out.push(l.value)
+    }
+}
+
+priv fn screen_rows(cfg: Config, mut v: View, mut out: Vec<str>, limit: u64) {
+    let total = v.preview.lines.len()
     if total == 0 { return }
     v.page = limit - out.len() - 1
     let last = if total > v.page { total - v.page } else { 0 }
-    v.scroll = if screen && !v.paused { last } else { std.num.min(v.scroll, last) }
+    v.scroll = if v.paused { std.num.min(v.scroll, last) } else { last }
     let end = std.num.min(total, v.scroll + v.page)
     let bar = line(cfg)
-    let label = if screen { "SCREEN" } else if v.patch { "DIFF" } else { "INDEX  WORK   NET LINES      FILE" }
-    ink(mut bar, "   $label     ${v.scroll + 1}-$end/$total    [ ] Scroll", "34")
+    ink(mut bar, "   SCREEN     ${v.scroll + 1}-$end/$total    [ ] Scroll", "34")
     out.push(bar.value)
-    for i in v.scroll..end {
-        if text { out.push(patch_row(cfg, v.preview.lines[i], screen)) }
-        else { out.push(file_row(cfg, v.preview.files[i], v.details)) }
+    for i in v.scroll..end { out.push(screen_row(cfg, v.preview.lines[i])) }
+}
+
+priv fn preview_rows(cfg: Config, mut v: View, mut out: Vec<str>, limit: u64) {
+    let a = current(v)
+    if cfg.height >= 16 {
+        out.push(separator(cfg))
+        if !a.registration.is_empty() { controller_preview(cfg, a, v.details, mut out); return }
+        let dir = line(cfg)
+        let folder = icon(cfg, "", "@")
+        ink(mut dir, "$folder  ", "34")
+        let room = dir.room
+        col(mut dir, clean(a.cwd), room, "1;34")
+        out.push(dir.value)
+        out.push(heading(cfg, a, v))
+        if v.details {
+            let details = line(cfg)
+            let t = a.target
+            ink(mut details, "${t.workspace}  ${t.index}  ${t.id}    ${v.preview.head}", "35")
+            out.push(details.value)
+        }
     }
+    if out.len() + 1 >= limit { return }
+    if cfg.mode == "open" { screen_rows(cfg, mut v, mut out, limit) }
+    else if !v.preview.files.is_empty() || !v.preview.diff.is_empty() { change_rows(cfg, mut v, mut out, limit) }
 }
 
 priv fn frame(cfg: Config, mut v: View, now: u64) -> Vec<str> {
@@ -110,9 +177,11 @@ priv fn frame(cfg: Config, mut v: View, now: u64) -> Vec<str> {
     if cfg.height >= 7 { out.push(commands(cfg, v)) }
     if tall { out.push("") }
     let sizes = layout(cfg, v.roster)
-    if cfg.height >= 8 { out.push(headings(cfg, sizes)) }
+    if cfg.height >= 8 && (tall || v.focus == "list") { out.push(headings(cfg, sizes)) }
     let free = if limit > out.len() { limit - out.len() } else { 1 }
-    let visible = if !tall || v.hidden { free } else { std.num.max(1, std.num.min(free - 6, free / 2)) }
+    // Give the files and the diff the room while they have focus.
+    let zoom = v.focus != "list"
+    let visible = if zoom { if tall { 1 } else { 0 } } else if !tall || v.hidden { free } else { std.num.max(1, std.num.min(free - 6, free / 2)) }
     if v.top > v.cursor { v.top = v.cursor }
     if v.cursor >= v.top + visible { v.top = v.cursor + 1 - visible }
     if v.top + visible > v.indices.len() {
@@ -130,7 +199,7 @@ priv fn frame(cfg: Config, mut v: View, now: u64) -> Vec<str> {
                    else if !v.roster.rows.is_empty() { "No matches" } else { no_rows }
         ink(mut l, text, "33")
         out.push(l.value)
-    } else if tall && !v.hidden { preview_rows(cfg, mut v, mut out, limit) }
+    } else if zoom || (tall && !v.hidden) { preview_rows(cfg, mut v, mut out, limit) }
     loop {
         if out.len() >= limit { break }
         out.push("")
@@ -139,15 +208,18 @@ priv fn frame(cfg: Config, mut v: View, now: u64) -> Vec<str> {
     let pos = if v.indices.is_empty() { 0 } else { v.cursor + 1 }
     let note = if !v.message.is_empty() { v.message.clone() }
                else if !v.roster.notice.is_empty() && !v.indices.is_empty() { v.roster.notice.clone() }
-               else if v.input_only { "INPUT only    Tab Show all" }
+               else if !v.search.is_empty() && !v.typing { "Filter /${v.search}    Esc Show all" }
+               else if v.input_only { "INPUT only    w Show all" }
                else if v.window_only { "Current window    Ctrl-R Show all" }
                else if cfg.demo { "Demo    Synthetic data" }
-               else if cfg.mode == "open" { "Read only    Live preview" }
+               else if cfg.mode == "open" { "Live preview" }
                else if cfg.mode == "repos" { "Git 3s    Ctrl-R Rescan" }
-               else { "Read only    Status 1s    Git 3s" }
+               else { "Status 1s    Git 3s" }
     ink(mut foot, "$pos / ${v.indices.len()}    $note", if v.message.is_empty() { "32" } else { "33" })
     out.push(foot.value)
     out.push("")
+    if !v.removal.phase.is_empty() { draw_dialog(cfg, removal_rows(cfg, v.removal), if v.removal.risks.is_empty() { "36" } else { "31" }, mut out) }
+    else if !v.draft.phase.is_empty() { draw_dialog(cfg, draft_rows(cfg, v.draft), "36", mut out) }
     out
 }
 
@@ -158,24 +230,25 @@ priv fn screen_preview(text: str) -> Preview {
 }
 
 priv fn get_preview(cfg: Config, q: Query) -> Preview needs { std.sys.Process, Cancellation, std.sys.Fs, std.sys.Clock } {
-    if cfg.demo { return demo_preview(q.patch) }
+    if cfg.demo { return if q.compare == "branch" { demo_branch() } else { demo_preview() } }
     if q.screen {
         let s = pane_text(Agent { target: q.target.clone() }, cfg.backend)
         return screen_preview(s)
     }
-    changes(cfg, q.path, q.patch)
+    changes(cfg, q)
 }
 
 priv fn request(v: View, cfg: Config) -> Query {
     let a = current(v)
-    Query { path: a.cwd.clone(), patch: v.patch, serial: v.serial,
+    let file = open_file(v).path
+    Query { path: a.cwd.clone(), reveal: !file.is_empty() && v.reveal == file, file, serial: v.serial, compare: v.compare.clone(),
             screen: cfg.mode == "open", target: a.target.clone() }
 }
 
 priv fn show_frame(cfg: Config, move roster: Roster) needs { std.sys.Process, Cancellation, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let v = View { roster }
     refilter(mut v)
-    if !v.indices.is_empty() { v.preview = get_preview(cfg, request(v, cfg)) }
+    if !v.indices.is_empty() { update_preview(mut v, get_preview(cfg, request(v, cfg))) }
     let rows = frame(cfg, mut v, wall())
     std.sys.Stdio.write_out(std.text.join(rows, "\n"))?
 }

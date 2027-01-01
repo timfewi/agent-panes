@@ -20,13 +20,17 @@ priv fn metadata(path: str, limit: u64, tail: bool) -> str needs { std.sys.Fs, s
     read_metadata(path, limit, tail) ?? ""
 }
 
-priv fn foreground(pid: u64) -> u64 needs { std.sys.Fs } {
+// comm can contain spaces and closing parentheses, so count fields after it.
+priv fn stat_field(pid: u64, index: u64) -> u64 needs { std.sys.Fs } {
     if pid == 0 { return 0 }
     let stat = std.sys.Fs.read_text("/proc/$pid/stat") ?? ""
-    // comm can contain spaces and closing parentheses. Field eight is tpgid.
     let fields = (std.text.rsplit_once(stat, ") ") ?? std.text.Pair { before: "", after: "" }).after.split(" ")
-    if fields.len() > 5 && decimal(fields[5]) { number(fields[5]) } else { 0 }
+    if fields.len() > index && decimal(fields[index]) { number(fields[index]) } else { 0 }
 }
+
+priv fn parent_process(pid: u64) -> u64 needs { std.sys.Fs } { stat_field(pid, 1) }
+
+priv fn foreground(pid: u64) -> u64 needs { std.sys.Fs } { stat_field(pid, 5) }
 
 priv fn claude_status(mut a: Agent, raw: str, pid: u64) fails { std.json.Bad } {
     let c = std.json.Cursor.new(raw)

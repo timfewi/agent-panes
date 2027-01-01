@@ -1,0 +1,204 @@
+namespace panes
+
+// The changed files of the selected checkout form a second list. Focus moves
+// from the main list to the files and then to the diff of a single file.
+priv fn open_file(v: View) -> Change {
+    if v.focus == "list" || v.file_cursor >= v.files.len() { return Change {} }
+    v.preview.files[v.files[v.file_cursor]].clone()
+}
+
+priv fn filter_files(mut v: View, path: str) {
+    v.files.clear()
+    let needle = std.text.lower(v.file_search)
+    for i in 0..v.preview.files.len() {
+        let name = v.preview.files[i].path
+        if !needle.is_empty() && !std.text.lower(name).contains(needle) { continue }
+        if !path.is_empty() && name == path { v.file_cursor = v.files.len() }
+        v.files.push(i)
+    }
+    if v.files.is_empty() { v.file_cursor = 0 }
+    else if v.file_cursor >= v.files.len() { v.file_cursor = v.files.len() - 1 }
+}
+
+// Periodic Git reads replace the content while the user is reading it.
+priv fn update_preview(mut v: View, content: Preview) {
+    // Keep the open file when a refresh fails, for example during a slow build.
+    if v.focus != "list" && !content.valid { v.message = content.summary.clone(); return }
+    let path = open_file(v).path
+    v.preview = content.clone()
+    filter_files(mut v, path)
+    if v.focus == "list" { return }
+    if v.preview.files.is_empty() {
+        leave_files(mut v)
+        v.message = "No changed files left"
+    } else if open_file(v).path != path {
+        v.focus = "files"
+        v.scroll = 0
+        v.reveal = ""
+    }
+}
+
+priv fn leave_files(mut v: View) {
+    v.focus = "list"
+    v.file_search = ""
+    v.reveal = ""
+    v.scroll = 0
+    filter_files(mut v, "")
+    v.file_cursor = 0
+}
+
+priv fn enter_files(mut v: View, mode: str) {
+    if mode == "open" { v.message = "Files are available in the agent and repository views" }
+    else if v.preview.files.is_empty() { v.message = "No changed files" }
+    else {
+        v.focus = "files"
+        v.patch = false
+        v.scroll = 0
+    }
+}
+
+priv fn step_file(mut v: View, up: bool) {
+    if v.files.is_empty() { return }
+    let last = v.files.len() - 1
+    v.file_cursor = if up { if v.file_cursor > 0 { v.file_cursor - 1 } else { last } }
+                    else { if v.file_cursor < last { v.file_cursor + 1 } else { 0 } }
+    v.scroll = 0
+    v.reveal = ""
+}
+
+priv fn scroll_by(mut v: View, up: bool, amount: u64) {
+    v.scroll = if !up { v.scroll + amount } else if v.scroll > amount { v.scroll - amount } else { 0 }
+}
+
+priv fn file_key(mut v: View, key: str) {
+    let half = std.num.max(1, v.page / 2)
+    let reading = v.focus == "diff"
+    match key {
+        "\x1b" | "\x1b[D" | "h" => {
+            if reading { v.focus = "files" }
+            else if key == "\x1b" && !v.file_search.is_empty() {
+                v.file_search = ""
+                filter_files(mut v, open_file(v).path)
+            } else { leave_files(mut v) }
+        },
+        "\t" => { if reading { leave_files(mut v) } else if !v.files.is_empty() { v.focus = "diff" } },
+        "\r" | "\n" | "\x1b[C" => {
+            if v.files.is_empty() { return }
+            v.focus = "diff"
+            // Opening a new file is the only way to put its contents on screen.
+            if key != "\x1b[C" && open_file(v).code == "??" { v.reveal = open_file(v).path }
+        },
+        "/" | "i" => { v.focus = "files"; v.typing = true },
+        "j" | "\x1b[B" | "\x0e" => { if reading { scroll_by(mut v, false, 1) } else { step_file(mut v, false) } },
+        "k" | "\x1b[A" | "\x10" => { if reading { scroll_by(mut v, true, 1) } else { step_file(mut v, true) } },
+        "b" => { switch_base(mut v) },
+        "n" => { step_file(mut v, false) },
+        "N" => { step_file(mut v, true) },
+        "g" | "\x1b[H" => {
+            if !reading { v.file_cursor = 0; v.reveal = "" }
+            v.scroll = 0
+        },
+        "G" | "\x1b[F" | "\x1b[4~" => {
+            if reading { v.scroll = std.u64.MAX / 2 }
+            else if !v.files.is_empty() { v.file_cursor = v.files.len() - 1; v.scroll = 0; v.reveal = "" }
+        },
+        "[" => { scroll_by(mut v, true, 1) },
+        "]" => { scroll_by(mut v, false, 1) },
+        "\x1b[5~" | "\x15" => { scroll_by(mut v, true, half) },
+        "\x1b[6~" | "\x04" => { scroll_by(mut v, false, half) },
+        _ => {},
+    }
+}
+
+priv fn file_typing(mut v: View, key: str) {
+    let path = open_file(v).path
+    match key {
+        "\x1b" => { v.file_search = ""; v.typing = false; filter_files(mut v, path) },
+        "\r" | "\n" | "\t" => { v.typing = false },
+        "\x1b[A" => { step_file(mut v, true) },
+        "\x1b[B" => { step_file(mut v, false) },
+        _ => {
+            v.file_search = edit(v.file_search, key)
+            filter_files(mut v, path)
+            if open_file(v).path != path { v.scroll = 0; v.reveal = "" }
+        },
+    }
+}
+
+// Rows of the open file. An untracked file stays closed until Enter.
+priv fn shown_diff(v: View) -> Vec<DiffRow> {
+    let file = open_file(v)
+    if v.focus == "list" { return v.preview.diff.clone() }
+    if file.path.is_empty() { return [] }
+    if v.preview.opened == file.path && (file.code != "??" || v.reveal == file.path) { return v.preview.contents.clone() }
+    if file.code == "??" {
+        let text = if v.reveal == file.path { "Reading file..." } else { "New file. Press Enter to show its contents." }
+        return [DiffRow { kind: .Note, text }]
+    }
+    let rows = Vec.new<DiffRow>()
+    let inside = false
+    for row in v.preview.diff {
+        if row.kind == .File { inside = row.text == file.path }
+        if inside { rows.push(row.clone()) }
+    }
+    if rows.is_empty() {
+        rows.push(DiffRow { kind: .Note, text: if v.preview.cut { "Reading diff..." } else { "No text changes to show" } })
+    }
+    rows
+}
+
+test "focus moves from the list through the files to one diff and back" {
+    let v = View { roster: Roster { rows: [Agent { cwd: "/tmp/one" }] } }
+    refilter(mut v)
+    let _ = keypress(mut v, "\t", "workspace")
+    assert v.focus == "list" && v.message == "No changed files"
+    update_preview(mut v, demo_preview())
+    let all = shown_diff(v).len()
+    let _ = keypress(mut v, "\t", "workspace")
+    let first = shown_diff(v)
+    assert v.focus == "files" && first[0].text == "README.md" && first.len() < all
+    let _ = keypress(mut v, "j", "workspace")
+    assert open_file(v).path == "src/main.blood" && v.cursor == 0
+    let _ = keypress(mut v, "\r", "workspace")
+    let _ = keypress(mut v, "j", "workspace")
+    assert v.focus == "diff" && v.scroll == 1
+    let _ = keypress(mut v, "\x1b", "workspace")
+    assert v.focus == "files" && open_file(v).path == "src/main.blood"
+    let _ = keypress(mut v, "\x1b", "workspace")
+    assert v.focus == "list" && keypress(mut v, "\x1b", "workspace") == "quit"
+}
+
+test "file search keeps the list filter and survives a refresh" {
+    let v = View { roster: Roster { rows: [Agent { cwd: "/tmp/one" }] } }
+    refilter(mut v)
+    update_preview(mut v, demo_preview())
+    for key in ["\t", "/", "K", "i", "t", "\r"] { assert keypress(mut v, key, "workspace") == "" }
+    assert v.files.len() == 1 && open_file(v).path == "src/kitty.blood" && v.search.is_empty()
+    update_preview(mut v, demo_preview())
+    assert v.files.len() == 1 && open_file(v).path == "src/kitty.blood"
+    let _ = keypress(mut v, "\x1b", "workspace")
+    assert v.focus == "files" && v.files.len() == 5 && open_file(v).path == "src/kitty.blood"
+}
+
+test "a failed refresh keeps the open file and a clean checkout closes it" {
+    let v = View { roster: Roster { rows: [Agent { cwd: "/tmp/one" }] } }
+    refilter(mut v)
+    update_preview(mut v, demo_preview())
+    for key in ["\t", "j", "\r"] { let _ = keypress(mut v, key, "workspace") }
+    update_preview(mut v, Preview { summary: "Git status too large or timed out" })
+    assert v.focus == "diff" && open_file(v).path == "src/main.blood" && v.message.contains("timed out")
+    update_preview(mut v, file_list("## main\x00", Map.new<str, str>()))
+    assert v.focus == "list" && v.message == "No changed files left"
+}
+
+test "new files are shown only after Enter" {
+    let v = View { roster: Roster { rows: [Agent { cwd: "/tmp/one" }] } }
+    refilter(mut v)
+    update_preview(mut v, demo_preview())
+    for key in ["\t", "G", "\x1b[C"] { let _ = keypress(mut v, key, "workspace") }
+    assert v.focus == "diff" && v.reveal.is_empty() && shown_diff(v)[0].text.contains("Press Enter")
+    let _ = keypress(mut v, "\r", "workspace")
+    assert v.reveal == open_file(v).path
+    let _ = keypress(mut v, "N", "workspace")
+    assert v.reveal.is_empty()
+}

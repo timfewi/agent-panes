@@ -1,0 +1,113 @@
+namespace panes
+
+// The branch a checkout is compared with and the commits it is missing.
+priv struct Base {
+    name: str = "",
+    refname: str = "",
+    ahead: u64 = 0,
+}
+
+priv fn common_git(root: str) -> str needs { std.sys.Fs } {
+    let own = linked_git(root)
+    if own.is_empty() { child(root, ".git") }
+    else if leaf(parent(own)) == "worktrees" { parent(parent(own)) } else { own }
+}
+
+priv fn ahead(base: Base) -> str { "${plural(base.ahead, "commit", "commits")} ahead of ${base.name}" }
+
+// Prefer the reference that already contains most of HEAD. A local main can
+// be newer than origin/main, or older after a merge on the server. Between
+// equals, the one with more commits of its own is the newer base.
+priv fn closest_base(text: str, names: Vec<str>, branch: str) -> Base {
+    for name in names {
+        let best = Base {}
+        let newest = 0u64
+        for row in text.lines() {
+            let parts = row.split("\t")
+            if parts.len() != 2 || parts[0] == "refs/heads/$branch" { continue }
+            let short = if parts[0] == "refs/heads/$name" { name.clone() }
+                        else if parts[0] == "refs/remotes/origin/$name" { "origin/$name" } else { continue }
+            let counts = parts[1].split(" ")
+            if counts.len() != 2 || !decimal(counts[0]) || !decimal(counts[1]) { continue }
+            // Counts are relative to the base, so the second one belongs to HEAD.
+            let own = number(counts[0])
+            let missing = number(counts[1])
+            if best.name.is_empty() || missing < best.ahead || (missing == best.ahead && own > newest) {
+                best = Base { name: short, refname: parts[0].clone(), ahead: missing }
+                newest = own
+            }
+        }
+        if !best.name.is_empty() { return best }
+    }
+    Base {}
+}
+
+priv fn find_base(g: Git, checkout: Place) -> Base needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs } {
+    let head = first_line(child(common_git(checkout.root), "refs/remotes/origin/HEAD"))
+    let default = std.text.strip_prefix(head, "ref: refs/remotes/origin/") ?? ""
+    let names: Vec<str> = if default.is_empty() { ["main", "master"] } else { [default] }
+    let args: Vec<str> = ["for-each-ref", "--format=%(refname)%09%(ahead-behind:HEAD)"]
+    for name in names {
+        args.push("refs/heads/$name")
+        args.push("refs/remotes/origin/$name")
+    }
+    let result = git(g, move args)
+    if result.limited || result.code != 0 { return Base {} }
+    closest_base(result.text, names, checkout.branch)
+}
+
+priv fn committed_files(names: str, counts: Map<str, str>) -> Vec<Change> {
+    let files = Vec.new<Change>()
+    let fields = names.split("\x00")
+    let i = 0u64
+    loop {
+        if i + 1 >= fields.len() { break }
+        let path = fields[i + 1]
+        if !fields[i].is_empty() {
+            files.push(Change { code: "${fields[i][0..1]} ", path: clean(path), stats: counts.lookup(path) ?? "—" })
+        }
+        i = i + 2
+    }
+    files
+}
+
+// Compare with the merge base, so new commits on the base never show up as
+// removed lines.
+priv fn branch_changes(mut p: Preview, g: Git, base: Base) needs { std.sys.Process, Cancellation, std.sys.Clock } {
+    let range = "${base.refname}...HEAD"
+    let list = diff_args()
+    for option in ["--name-status", "-z", range.clone(), "--"] { list.push(option.clone()) }
+    let names = git(g, move list)
+    if names.limited || names.code != 0 { p.summary = "${p.summary}    Cannot read the commits of this branch"; return }
+    let numbers = diff_args()
+    for option in ["--numstat", "-z", range.clone(), "--"] { numbers.push(option.clone()) }
+    let delta = git(g, move numbers)
+    p.view = "branch"
+    p.range = range.clone()
+    p.files = committed_files(names.text, if delta.code == 0 { stats(delta.text) } else { Map.new<str, str>() })
+    p.summary = "${p.summary}    ${ahead(base)}"
+    let log = git(g, ["log", "--no-show-signature", "--no-color", "--format=%h%x09%s", "--max-count=20", "${base.refname}..HEAD"])
+    for row in log.text.lines() {
+        let .Ok(pair) = try std.text.split_once(row, "\t") else { continue }
+        p.diff.push(DiffRow { kind: .Commit, label: clean(pair.before), text: content(pair.after, 0) })
+    }
+    if base.ahead > 20 { p.diff.push(DiffRow { kind: .Note, text: "${base.ahead - 20} older commits not listed" }) }
+    add_patch(mut p, g, "committed", [range], "")
+}
+
+test "the closest base wins and a branch is never compared with itself" {
+    let names: Vec<str> = ["main"]
+    let text = "refs/heads/main\t0 2\nrefs/remotes/origin/main\t0 5\n"
+    let base = closest_base(text, names, "feat/x")
+    assert base.name == "main" && base.ahead == 2
+    assert closest_base(text, names, "main").name == "origin/main"
+    assert closest_base("refs/heads/main\t0 2\nrefs/remotes/origin/main\t4 2\n", names, "x").name == "origin/main"
+    assert closest_base("refs/heads/main\t0 0\n", names, "main").name.is_empty()
+    assert closest_base("refs/heads/master\t1 0\n", ["main", "master"], "x").refname == "refs/heads/master"
+}
+
+test "committed files keep their state and line counts" {
+    let files = committed_files("M\x00src/a b\x00A\x00new\x00D\x00old\x00", stats("3\t1\tsrc/a b\x00"))
+    assert files.len() == 3 && files[0].path == "src/a b" && files[0].stats == "+3 -1"
+    assert files[1].code == "A " && files[2].code == "D "
+}

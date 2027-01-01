@@ -20,7 +20,8 @@ to inspect a staged install.
 - The terminal tests use Python 3.11+, Bash and Git. They create temporary
   checkouts and shells named after agents. They never start a real AI client.
 - `make test-tmux` uses a private socket and PTYs to test the bindings, Git
-  isolation, linked worktrees, cancellation, resizing and terminal restoration.
+  isolation, the file and branch views, creating and deleting worktrees,
+  cancellation, resizing and terminal restoration.
 - `make test-kitty` needs Kitty, `kitten`, Xvfb and software OpenGL. The test
   driver controls a separate Kitty instance over a private Unix socket.
   The overlays use the permissions in the shipped configuration.
@@ -69,6 +70,15 @@ navigation key to changed row text was 1.95 ms in this sample.
 - [navigation](../src/navigation.blood) updates selection and filters.
   [table](../src/table.blood), [screen](../src/screen.blood) and
   [preview](../src/preview.blood) render in terminal cells.
+- [files](../src/files.blood) moves the focus between the list, the changed
+  files and a diff. [diff](../src/diff.blood) parses patches into display rows.
+  [branch](../src/branch.blood) finds the main branch and reads the commits
+  that are not on it.
+- [create](../src/create.blood) adds a worktree and [worktree](../src/worktree.blood)
+  inspects and deletes one. Both share a worker that is never cancelled, so
+  closing the picker waits for them. [dialog](../src/dialog.blood) draws their
+  dialogs. [launch](../src/launch.blood) opens shells, editors, `lazygit` and
+  agents in new windows.
 - [git](../src/git.blood) and [repositories](../src/repositories.blood)
   share Git command preparation. [activity](../src/activity.blood) reads
   bounded local metadata. [controller](../src/controller.blood) handles

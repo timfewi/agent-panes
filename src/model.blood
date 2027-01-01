@@ -75,15 +75,18 @@ priv fn first_line(path: str) -> str needs { std.sys.Fs } {
     read_first_line(path) ?? ""
 }
 
+// The private Git directory of a linked worktree or submodule.
+priv fn linked_git(dir: str) -> str needs { std.sys.Fs } {
+    let path = std.text.strip_prefix(first_line(child(dir, ".git")), "gitdir: ") ?? ""
+    if path.is_empty() { "" } else { std.sys.Fs.resolve(child(dir, path)) ?? "" }
+}
+
 priv fn checkout(dir: str, marker: str, linked: bool) -> Place needs { std.sys.Fs } {
     let git = marker.clone()
     let repo = leaf(dir)
     let tree = ""
     if linked {
-        let link = first_line(marker)
-        let path = std.text.strip_prefix(link, "gitdir: ") ?? ""
-        if path.is_empty() { return Place {} }
-        git = std.sys.Fs.resolve(child(dir, path)) ?? ""
+        git = linked_git(dir)
         if git.is_empty() { return Place {} }
         let group = parent(git)
         if leaf(group) == "worktrees" {
@@ -106,7 +109,8 @@ priv fn checkout(dir: str, marker: str, linked: bool) -> Place needs { std.sys.F
 
 // Read metadata only. A 50-pane roster must never spawn 50 copies of Git.
 priv fn place(cwd: str) -> Place needs { std.sys.Fs } {
-    if !cwd.starts_with("/") { return Place {} }
+    // The parents of a deleted directory can belong to a different checkout.
+    if !cwd.starts_with("/") || !(std.sys.Fs.exists(cwd) ?? false) { return Place {} }
     let dir = std.sys.Fs.resolve(cwd) ?? ""
     loop {
         if dir.is_empty() { break }

@@ -1,0 +1,329 @@
+namespace panes
+
+// State of the confirmation dialog. An empty phase means it is closed.
+// Anything that can be lost is a risk and needs the stronger key.
+priv struct Removal {
+    phase: str = "",
+    path: str = "",
+    name: str = "",
+    branch: str = "",
+    risks: Vec<str> = [],
+    notes: Vec<str> = [],
+    mark: str = "",
+    dirty: bool = false,
+    message: str = "",
+    panes: Vec<Agent> = [],
+    close: bool = false,
+    merged: str = "",
+    tip: str = "",
+    drop: bool = false,
+}
+
+priv struct Chore {
+    path: str,
+    agents: Vec<Agent> = [],
+    confirmed: Removal = Removal {},
+    draft: Draft = Draft {},
+}
+
+priv fn blocked(path: str, message: str) -> Removal {
+    Removal { phase: "blocked", path: path.clone(), name: clean(leaf(path)), message: message.clone() }
+}
+
+priv fn summarize(names: Vec<str>, limit: u64) -> str {
+    let shown = Vec.new<str>()
+    for name in names {
+        if shown.len() == limit { break }
+        shown.push(clean(name))
+    }
+    let text = std.text.join(shown, ", ")
+    if names.len() > limit { "$text and ${names.len() - limit} more" } else { text }
+}
+
+priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+priv fn ancestry(pid: u64) -> Vec<u64> needs { std.sys.Fs } {
+    let chain = Vec.new<u64>()
+    let next = pid
+    loop {
+        if next <= 1 || chain.len() >= 64 { break }
+        chain.push(next)
+        next = parent_process(next)
+    }
+    chain
+}
+
+// Look at working directories instead of terminal panes. This also finds
+// servers and agents started from another terminal.
+priv fn occupants(cfg: Config, path: str, agents: Vec<Agent>, mut r: Removal) needs { std.sys.Fs } {
+    let known = Vec.new<u64>()
+    for a in agents {
+        known.push(a.foreground_pid)
+        if matches(["IDLE", "DONE", "STOPPED", "ERROR", "QUIET"], a.state) { r.notes.push("${a.name} is open here and ${std.text.lower(a.state)}") }
+        else if a.state == "UNKNOWN" { r.risks.push("${a.name} is open here and may still be working") }
+        else { r.risks.push("${a.name} is open here with status ${a.state}") }
+    }
+    let own = ancestry(number(leaf(std.sys.Fs.read_link("/proc/self") ?? "")))
+    let others = Vec.new<str>()
+    let entries = std.sys.Fs.list("/proc") ?? []
+    for entry in entries {
+        if !decimal(entry.name) { continue }
+        let pid = number(entry.name)
+        let cwd = std.sys.Fs.read_link("/proc/$pid/cwd") ?? ""
+        if !below(cwd, path) || own.contains(pid) { continue }
+        let related = false
+        for id in ancestry(pid) { if known.contains(id) { related = true } }
+        if related { continue }
+        let name = clean((std.sys.Fs.read_text("/proc/$pid/comm") ?? "").trim())
+        if name.is_empty() || name == "agent-panes" { continue }
+        if cfg.names.contains(std.text.lower(name)) {
+            known.push(pid)
+            r.risks.push("$name is open here and may still be working")
+        } else if !others.contains(name) { others.push(name) }
+    }
+    if !others.is_empty() { r.notes.push("Also open here: ${summarize(others, 4)}") }
+}
+
+// Closing the only pane of a session would also end the session, so the
+// first one stays. Kitty answers on the terminal of the input thread, so
+// there only the agents of the last refresh are known.
+priv fn panes_in(cfg: Config, path: str, agents: Vec<Agent>, mut r: Removal)
+    needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Random } {
+    if cfg.backend == "kitty" {
+        for a in agents { if decimal(a.target.id) { r.panes.push(a.clone()) } }
+        return
+    }
+    let known = Vec.new<str>()
+    for a in agents { known.push(a.target.id.clone()) }
+    let inside = Vec.new<Agent>()
+    let alive = Vec.new<str>()
+    for a in tmux_snapshot(cfg).rows {
+        // The picker itself can run in a normal pane.
+        if a.name != "agent-panes" && (known.contains(a.target.id) || below(a.cwd, path)) { inside.push(a.clone()) }
+        else { alive.push(a.target.workspace.clone()) }
+    }
+    for a in inside {
+        if alive.contains(a.target.workspace) { r.panes.push(a.clone()); continue }
+        alive.push(a.target.workspace.clone())
+        r.notes.push("Pane ${a.target.index} stays open to keep session ${a.target.workspace} alive")
+    }
+}
+
+priv fn close_panes(cfg: Config, panes: Vec<Agent>) -> str needs { std.sys.Process, Cancellation, std.sys.Clock } {
+    let closed = 0u64
+    for a in panes {
+        let t = a.target
+        let result = if cfg.backend == "kitty" { kitten(["@", "close-window", "--match", "id:${t.id} and pid:${t.pid}"], 4096) }
+                     else { run("tmux", ["kill-pane", "-t", t.id.clone()], 1200, 4096) }
+        if result.code == 0 { closed = closed + 1 }
+    }
+    if closed == panes.len() { " Closed ${plural(closed, "pane", "panes")}." }
+    else { " Closed $closed of ${plural(panes.len(), "pane", "panes")}." }
+}
+
+// The commits stay reachable through the base branch. Keep the branch if it
+// has moved since the dialog was confirmed.
+priv fn drop_branch(g: Git, r: Removal) -> str needs { std.sys.Process, Cancellation, std.sys.Clock } {
+    let tip = git(g, ["rev-parse", "--verify", "--quiet", "refs/heads/${r.branch}"])
+    if tip.code != 0 || tip.text.trim() != r.tip { return " Branch ${r.branch} has changed and was kept." }
+    if git(g, ["branch", "-D", "--", r.branch.clone()]).code != 0 { return " Git could not delete branch ${r.branch}." }
+    " Branch ${r.branch} deleted, was ${prefix(r.tip, 8)}."
+}
+
+priv fn pane_ids(panes: Vec<Agent>) -> str {
+    let ids = Vec.new<str>()
+    for a in panes { ids.push(a.target.id.clone()) }
+    std.text.join(ids, " ")
+}
+
+// Git itself deletes ignored files and detached commits without asking.
+priv fn inspect(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let path = job.path
+    let p = place(path)
+    if path.is_empty() || (std.sys.Fs.resolve(path) ?? "") != path || p.root != path { return blocked(path, "This worktree no longer exists") }
+    if p.tree.is_empty() { return blocked(path, "Only linked worktrees can be deleted") }
+    if !below(path, cfg.root) || path == cfg.root { return blocked(path, "Outside the code root. Set --root to include it.") }
+    let lock = child(linked_git(path), "locked")
+    if std.sys.Fs.exists(lock) ?? true {
+        let reason = clean(first_line(lock))
+        return blocked(path, if reason.is_empty() { "Locked. Run git worktree unlock first." } else { "Locked: $reason" })
+    }
+    // Submodule repositories live in the private Git directory and can hold commits of their own.
+    if std.sys.Fs.exists(child(linked_git(path), "modules")) ?? true {
+        return blocked(path, "Contains submodules. Delete it with git worktree remove --force.")
+    }
+    let g = Git { root: path.clone(), env: cfg.git_env.clone(), deadline: ms() + 5000 }
+    if !prepare(mut g) { return blocked(path, "Cannot verify Git checkout") }
+    let list = git(g, ["worktree", "list", "--porcelain", "-z"])
+    if list.limited || list.code != 0 { return blocked(path, "Cannot list worktrees") }
+    for row in list.text.split("\x00") {
+        let other = std.text.strip_prefix(row, "worktree ") ?? ""
+        if other != path && below(other, path) {
+            return blocked(path, "Contains another worktree: ${clean(other[path.len() + 1..])}")
+        }
+    }
+    let status = git(g, ["status", "--porcelain=v1", "--no-renames", "--ignore-submodules=dirty",
+                         "--untracked-files=normal", "--ignored=traditional", "-z"])
+    if status.limited || status.code != 0 { return blocked(path, "Cannot read Git status") }
+    let r = Removal { phase: "ready", path: path.clone(), name: p.tree.clone(), branch: p.branch.clone() }
+    let changed = Vec.new<str>()
+    let ignored = Vec.new<str>()
+    let records = Vec.new<str>()
+    for row in status.text.split("\x00") {
+        if row.len() < 4 || !row.is_char_boundary(3) { continue }
+        if row.starts_with("!! ") { ignored.push(row[3..].clone()) }
+        else { changed.push(row[3..].clone()); records.push(row.clone()) }
+    }
+    r.dirty = !changed.is_empty()
+    if r.dirty { r.risks.push("${plural(changed.len(), "uncommitted change", "uncommitted changes")} will be lost: ${summarize(changed, 3)}") }
+    if p.branch.starts_with("detached ") {
+        let refs = git(g, ["for-each-ref", "--contains", "HEAD", "--count=1", "--format=%(refname)"])
+        if refs.code != 0 || refs.text.is_empty() { r.risks.push("The current commit is not on any branch or tag") }
+    } else {
+        let base = find_base(g, p)
+        let head = git(g, ["rev-parse", "HEAD"])
+        if head.code == 0 { r.tip = head.text.trim() }
+        // Never offer to delete the local copy of the main branch itself.
+        let main = matches(["main", "master"], p.branch) || base.name == "origin/${p.branch}"
+        if !base.name.is_empty() && base.ahead == 0 && !r.tip.is_empty() && !main { r.merged = base.name.clone() }
+        let state = if base.ahead > 0 { ", ${ahead(base)}" } else { "" }
+        if r.merged.is_empty() { r.notes.push("Branch ${p.branch} and its commits are kept$state") }
+    }
+    if !ignored.is_empty() { r.notes.push("Ignored files are deleted too: ${summarize(ignored, 3)}") }
+    occupants(cfg, path, job.agents, mut r)
+    panes_in(cfg, path, job.agents, mut r)
+    r.mark = std.text.join([p.branch.clone(), std.text.join(records, "\x00"), std.text.join(r.risks, "\x00")], "\x01")
+    r
+}
+
+// Inspect again right before deleting. Ask once more if the user would now
+// lose something the dialog did not show.
+priv fn remove(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let fresh = inspect(cfg, job)
+    if fresh.phase != "ready" { return fresh }
+    let asked = job.confirmed
+    let moved = (asked.close && pane_ids(fresh.panes) != pane_ids(asked.panes)) || (asked.drop && fresh.merged != asked.merged)
+    fresh.close = asked.close && !fresh.panes.is_empty()
+    fresh.drop = asked.drop && !fresh.merged.is_empty()
+    if moved || fresh.mark != asked.mark {
+        fresh.message = "Something changed. Please check again."
+        return fresh
+    }
+    let g = Git { root: job.path.clone(), env: cfg.git_env.clone(), deadline: ms() + 5000 }
+    if !prepare(mut g) { return blocked(job.path, "Cannot verify Git checkout") }
+    let common = parent(parent(linked_git(job.path)))
+    if common.is_empty() { return blocked(job.path, "Cannot find the main repository") }
+    g.root = common
+    g.deadline = ms() + 600000
+    g.errors = .MergeStdout
+    let args: Vec<str> = ["worktree", "remove"]
+    if fresh.dirty { args.push("--force") }
+    args.push("--")
+    args.push(job.path.clone())
+    let result = git(g, move args)
+    if result.limited { return blocked(job.path, "Git did not finish in time. Files may be partly deleted.") }
+    if result.code != 0 {
+        let reason = clean(result.text[0..(result.text.find("\n") ?? result.text.len())])
+        return blocked(job.path, if reason.is_empty() { "Git could not delete the worktree" } else { reason })
+    }
+    fresh.phase = "done"
+    fresh.message = "Deleted worktree ${fresh.name}."
+    if fresh.drop { g.errors = .Null; fresh.message.push(drop_branch(g, fresh)) }
+    else if !fresh.branch.starts_with("detached ") { fresh.message.push(" Branch ${fresh.branch} kept.") }
+    if fresh.close && cfg.backend != "kitty" { fresh.message.push(close_panes(cfg, fresh.panes)) }
+    fresh
+}
+
+priv fn chore_worker(cfg: Config, jobs: std.sync.Channel<Chore>, results: std.sync.Channel<Removal>, drafts: std.sync.Channel<Draft>)
+    needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    loop {
+        let .Ok(job) = try jobs.recv() else { break }
+        if !job.draft.phase.is_empty() { let _ = drafts.try_send(create(cfg, job.draft)); continue }
+        let confirmed = job.confirmed.phase == "removing"
+        let _ = results.try_send(if confirmed { remove(cfg, job) } else { inspect(cfg, job) })
+    }
+}
+
+priv fn agents_in(v: View, path: str) -> Vec<Agent> {
+    let found = Vec.new<Agent>()
+    for a in v.roster.rows { if !a.target.id.is_empty() && a.state != "SHELL" && below(a.cwd, path) { found.push(a.clone()) } }
+    found
+}
+
+priv fn removal_key(mut v: View, key: str) -> str {
+    if key == "\x03" { return "quit" }
+    let phase = v.removal.phase
+    if phase == "removing" { return "" }
+    if matches(["\x1b", "n", "q"], key) { v.removal = Removal {}; return "" }
+    if phase == "ready" && key == (if v.removal.risks.is_empty() { "y" } else { "D" }) {
+        v.removal.phase = "removing"
+        return "remove"
+    }
+    if phase == "ready" && key == "p" && !v.removal.panes.is_empty() { v.removal.close = !v.removal.close }
+    if phase == "ready" && key == "b" && !v.removal.merged.is_empty() { v.removal.drop = !v.removal.drop }
+    ""
+}
+
+priv fn option(on: bool, key: str, text: str) -> DialogRow {
+    DialogRow { text: "${if on { "[x]" } else { "[ ]" }} $key  $text", color: if on { "1;33" } else { "" }, vital: on }
+}
+
+priv fn removal_rows(cfg: Config, r: Removal) -> Vec<DialogRow> {
+    let strong = if r.risks.is_empty() { "1;36" } else { "1;31" }
+    let rows: Vec<DialogRow> = [
+        DialogRow { text: "Delete worktree ${r.name}?", color: strong, vital: true },
+        DialogRow { text: short_path(r.path, cfg.home), color: "34" },
+        DialogRow {},
+    ]
+    for i in 0..r.risks.len() { rows.push(DialogRow { text: "! ${r.risks[i]}", color: "31", vital: i == 0 }) }
+    for text in r.notes { rows.push(DialogRow { text: text.clone() }) }
+    if !r.message.is_empty() { rows.push(DialogRow { text: r.message.clone(), color: "33", vital: r.phase == "blocked" }) }
+    if r.phase == "ready" && (!r.panes.is_empty() || !r.merged.is_empty()) {
+        rows.push(DialogRow {})
+        if !r.panes.is_empty() {
+            let names = Vec.new<str>()
+            for a in r.panes { if !names.contains(a.name) { names.push(a.name.clone()) } }
+            rows.push(option(r.close, "p", "Close ${plural(r.panes.len(), "pane", "panes")}: ${summarize(names, 4)}"))
+        }
+        if !r.merged.is_empty() { rows.push(option(r.drop, "b", "Delete branch ${r.branch}, merged into ${r.merged}")) }
+    }
+    rows.push(DialogRow {})
+    let keys = match r.phase {
+        "ready" => if r.risks.is_empty() { "y Delete    n Cancel" } else { "D Delete anyway    n Cancel" },
+        "checking" => "Checking for unsaved work...    n Cancel",
+        "removing" => "Deleting...",
+        _ => "n Close",
+    }
+    rows.push(DialogRow { text: keys, color: "1;36", vital: true })
+    rows
+}
+
+test "a worktree at risk needs the stronger key and only one confirmation" {
+    let v = View { roster: Roster {} }
+    v.removal = Removal { phase: "checking", path: "/code/x" }
+    assert keypress(mut v, "y", "workspace") == "" && v.removal.phase == "checking"
+    v.removal = Removal { phase: "ready", path: "/code/x", risks: ["1 uncommitted change will be lost"] }
+    assert keypress(mut v, "y", "workspace") == "" && keypress(mut v, "\r", "workspace") == ""
+    assert v.removal.phase == "ready" && keypress(mut v, "D", "workspace") == "remove"
+    assert keypress(mut v, "D", "workspace") == "" && keypress(mut v, "\x1b", "workspace") == ""
+    assert v.removal.phase == "removing"
+    v.removal = Removal { phase: "ready", path: "/code/x" }
+    assert keypress(mut v, "D", "workspace") == "" && keypress(mut v, "y", "workspace") == "remove"
+    v.removal = Removal { phase: "blocked", path: "/code/x" }
+    assert keypress(mut v, "y", "workspace") == "" && keypress(mut v, "q", "workspace") == ""
+    assert v.removal.phase.is_empty()
+}
+
+test "panes and a merged branch are only touched after they were selected" {
+    let v = View { roster: Roster {} }
+    v.removal = Removal { phase: "ready", path: "/code/x", branch: "feat/x" }
+    for key in ["p", "b"] { let _ = keypress(mut v, key, "workspace") }
+    assert !v.removal.close && !v.removal.drop
+    v.removal.panes = [Agent { name: "codex", target: Target { id: "%3" } }]
+    v.removal.merged = "main"
+    for key in ["p", "b", "p"] { let _ = keypress(mut v, key, "workspace") }
+    assert !v.removal.close && v.removal.drop
+    let text = ""
+    for row in removal_rows(Config {}, v.removal) { text.push("${row.text}\n") }
+    assert text.contains("[ ] p  Close 1 pane: codex") && text.contains("[x] b  Delete branch feat/x, merged into main")
+}

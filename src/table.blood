@@ -71,21 +71,48 @@ priv fn title(cfg: Config, roster: Roster) -> str {
     l.value
 }
 
+priv fn hints(cfg: Config, v: View) -> Vec<str> {
+    let base = if v.preview.view == "branch" { "b Working tree" } else if v.preview.base.ahead > 0 { "b Branch diff" } else { "" }
+    if v.focus != "list" {
+        let keys: Vec<str> = if v.focus == "files" { ["j/k File", "Enter Diff", "/ Find file", "Esc Back", "e Editor", "q Close", "[ ] Scroll"] }
+            else if open_file(v).code == "??" && v.reveal.is_empty() { ["Enter Show contents", "n/N File", "Esc Files", "e Editor", "q Close"] }
+            else { ["j/k Scroll", "n/N File", "Esc Files", "e Editor", "q Close", "g/G Start, end"] }
+        if !base.is_empty() { keys.push(base) }
+        return keys
+    }
+    if cfg.mode == "open" {
+        return ["j/k Move", "/ Search", "Enter Jump", "p Preview", "q Close", "w Waiting", "Ctrl-W Window", "v Details"]
+    }
+    let keys: Vec<str> = ["j/k Move", "/ Search", if cfg.mode == "repos" { "Enter Shell" } else { "Enter Jump" }, "Tab Files"]
+    if !current(v).place.root.is_empty() { keys.push("n New worktree") }
+    if !current(v).place.tree.is_empty() { keys.push("d Delete worktree") }
+    keys.push("q Close")
+    if !base.is_empty() { keys.push(base) }
+    keys.push(if line(cfg).room >= 96 { "p Wide diff" } else { "p Diff" })
+    keys.push("l Lazygit")
+    keys.push("e Editor")
+    keys.push("v Details")
+    keys.push("Ctrl-R Refresh")
+    keys
+}
+
+// Hints are ordered by importance. The rest is dropped on a narrow screen.
 priv fn commands(cfg: Config, v: View) -> str {
     let l = line(cfg)
     if v.typing {
-        let marker = icon(cfg, "", "/")
+        let marker = icon(cfg, "", "/")
         let cursor = icon(cfg, "▏", "_")
         let size = if l.room > 5 { l.room - 5 } else { 1 }
-        ink(mut l, "$marker  ${suffix(v.search, size)}$cursor", "1;34")
-    } else {
-        let keys = match cfg.mode {
-            "repos" => "j/k Move   / Search   Enter Shell   l Lazygit   p Diff   q Close   Ctrl-R Refresh",
-            "open" => "j/k Move   / Search   Enter Jump   Tab Input   Ctrl-W Window   p Preview   q Close",
-            _ => "j/k Move   / Search   Enter Jump   p Diff   d Details   q Close   Ctrl-R Refresh",
-        }
-        let compact = "j/k Move  / Find  Enter Open  p View  q Close"
-        ink(mut l, if l.room < keys.len() { compact } else { keys }, "1;34")
+        ink(mut l, "$marker  ${suffix(if v.focus == "list" { v.search } else { v.file_search }, size)}$cursor", "1;34")
+        let help = if v.focus == "list" { "      Enter Jump   Tab Keep filter   Esc Clear" } else { "      Enter Keep filter   Esc Clear" }
+        if help.len() <= l.room { ink(mut l, help, "90") }
+        return l.value
+    }
+    let keys = hints(cfg, v)
+    for i in 0..keys.len() {
+        let text = if i == 0 { keys[i].clone() } else { "   ${keys[i]}" }
+        if text.len() > l.room { break }
+        ink(mut l, text, "1;34")
     }
     l.value
 }

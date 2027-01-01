@@ -24,11 +24,11 @@ priv struct Capture {
     limited: bool = false,
 }
 
-priv fn capture(cmd: std.sys.Command, limit: u64, grouped: bool) -> Capture
+priv fn capture(cmd: std.sys.Command, limit: u64, grouped: bool, stderr: std.sys.Stream) -> Capture
     needs { std.sys.Process, std.sys.Clock, Cancellation } {
     if Cancellation.requested() { return Capture { limited: true } }
     let opts = std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: grouped, reset_sigpipe: true,
+        stdin: .Null, stdout: .Capture, stderr: stderr.clone(), own_group: grouped, reset_sigpipe: true,
     }
     let deadline = std.sys.Clock.now() + cmd.timeout_ns
     let .Ok(child_process) = try std.sys.spawn_io(cmd, opts) else { return Capture {} }
@@ -38,7 +38,8 @@ priv fn capture(cmd: std.sys.Command, limit: u64, grouped: bool) -> Capture
         let now = std.sys.Clock.now()
         if now >= deadline || bytes.len() > limit || Cancellation.requested() {
             std.sys.IoChild.abort(move pipe)
-            return Capture { limited: true }
+            // A diff cut at the limit is still useful. Everything else checks the flag.
+            return Capture { limited: true, text: std.bytes.Bytes.into_str_lossy(move bytes) }
         }
         let wait = std.num.min(16000000, deadline - now)
         match try pipe.read_stdout_within(mut bytes, wait) {
@@ -61,5 +62,5 @@ priv fn run(program: str, move args: Vec<str>, timeout_ms: u64, limit: u64) -> C
     let cmd = std.sys.command(program)
     cmd.args = move args
     cmd.timeout_ns = timeout_ms * 1000000
-    capture(cmd, limit, true)
+    capture(cmd, limit, true, .Null)
 }

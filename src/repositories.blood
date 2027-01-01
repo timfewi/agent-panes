@@ -51,7 +51,7 @@ priv fn repo_row(cfg: Config, path: str, pinned: bool) -> Option<Agent>
     let row = Agent { cwd: root.clone(), place: p.clone() }
     let g = Git { root: root.clone(), env: cfg.git_env.clone(), deadline: ms() + 500 }
     if prepare(mut g) {
-        let result = git(g, ["status", "--porcelain=v1", "--no-renames", "--branch", "--ignore-submodules=dirty", "-z"])
+        let result = git(g, status_args("--untracked-files=normal"))
         if result.code == 0 {
             let info = file_list(result.text, Map.new<str, str>())
             if info.files.is_empty() && !pinned && !cfg.all_repos { return .None }
@@ -101,40 +101,4 @@ priv fn repo_snapshot(cfg: Config, here: Agent) -> Roster
         roster.rows.push(result.row.clone())
     }
     roster
-}
-
-// tmux expands formats even when -c is passed as one literal argv item.
-// Runs of '#' before '[' are already literal. A slash protects a final ';'.
-priv fn tmux_directory(path: str) -> str {
-    let out = ""
-    let hashes = 0u64
-    for c in path.chars() {
-        if c == 35 { hashes = hashes + 1; continue }
-        if hashes > 0 {
-            out.push(std.text.repeat(if c == 91 { "#" } else { "##" }, hashes))
-            hashes = 0
-        }
-        std.text.push_scalar(mut out, c)
-    }
-    out.push(std.text.repeat("##", hashes))
-    out.push("/")
-    out
-}
-
-priv fn launch_repo(cfg: Config, path: str, lazygit: bool) -> bool needs { std.sys.Process, Cancellation, std.sys.Fs, std.sys.Clock } {
-    let resolved = std.sys.Fs.resolve(path) ?? ""
-    if path.is_empty() || path != resolved || !below(resolved, cfg.root) || place(resolved).root != path { return false }
-    if cfg.backend == "kitty" {
-        let args: Vec<str> = ["@", "launch", "--type=tab", "--cwd", resolved.clone()]
-        if lazygit { args.push("lazygit") }
-        return kitten(args, 4096).code == 0
-    }
-    let args: Vec<str> = ["new-window", "-c", tmux_directory(path)]
-    if !cfg.session.is_empty() { args.push("-t"); args.push("${cfg.session}:") }
-    if lazygit { args.push("lazygit") }
-    run("tmux", move args, 1200, 4096).code == 0
-}
-
-test "tmux expansions and trailing semicolons are literal directory names" {
-    assert tmux_directory("/a/#{pane_id}/##[test]/foo;") == "/a/##{pane_id}/##[test]/foo;/"
 }

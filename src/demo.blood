@@ -28,24 +28,103 @@ priv fn demo_roster(cfg: Config, now: u64) -> Roster {
     roster
 }
 
-priv fn demo_preview(patch: bool) -> Preview {
+priv fn demo_preview() -> Preview {
     let p = file_list("## main...origin/main\x00 M README.md\x00M  src/main.blood\x00 M src/preview.blood\x00 M src/kitty.blood\x00?? tests/navigation.blood\x00",
-                      stats("8\t2\tREADME.md\x0014\t3\tsrc/main.blood\x0037\t13\tsrc/preview.blood\x0012\t5\tsrc/kitty.blood\x00"))
-    if patch {
-        p.lines = ["EDITED", "diff --git a/README.md b/README.md", "@@ -1 +1 @@", "-Browse panes", "+Browse agents in tmux and Kitty", "STAGED", "diff --git a/src/main.blood b/src/main.blood", "+namespace panes"]
-    }
+                      stats("2\t1\tREADME.md\x001\t0\tsrc/main.blood\x004\t2\tsrc/preview.blood\x001\t1\tsrc/kitty.blood\x00"))
+    let _ = parse_diff(DEMO_EDITED, "edited", 1000, mut p.diff)
+    let _ = parse_diff(DEMO_STAGED, "staged", 1000, mut p.diff)
+    p.base = Base { name: "origin/main", refname: "refs/remotes/origin/main", ahead: 2 }
+    p.summary = "${p.summary}    ${ahead(p.base)}"
     p
+}
+
+priv fn demo_branch() -> Preview {
+    let p = Preview { valid: true, view: "branch", range: "main...HEAD", base: demo_preview().base }
+    p.summary = "Files 4    1 staged    3 edited    1 new    0 conflicts    ${ahead(p.base)}"
+    p.files = [Change { code: "M ", path: "src/main.blood", stats: "+1 -0" }]
+    p.diff = [DiffRow { kind: .Commit, label: "4be12f0", text: "Document the plain text mode" },
+              DiffRow { kind: .Commit, label: "a90c6d3", text: "Add a plain text mode" }]
+    let _ = parse_diff(DEMO_STAGED, "committed", 1000, mut p.diff)
+    p
+}
+
+priv const DEMO_EDITED: str = r#"diff --git a/README.md b/README.md
+@@ -1,4 +1,5 @@
+ # agent-panes
+
+-Browse panes in tmux
++Browse agents in tmux and Kitty
++Review their changes before you jump
+
+diff --git a/src/kitty.blood b/src/kitty.blood
+@@ -87,3 +87,3 @@ priv fn kitty_focus(t: Target) -> bool
+     if !decimal(t.id) { return false }
+-    kitten(["@", "focus-window", "--match", "id:${t.id}"])
++    kitten(["@", "focus-window", "--match", "id:${t.id} and pid:${t.pid}"])
+ }
+diff --git a/src/preview.blood b/src/preview.blood
+@@ -42,7 +42,9 @@ priv fn heading(cfg: Config, a: Agent) -> str
+     let l = line(cfg)
+-    ink(mut l, a.title, "34")
+-    l
++    let name = if a.repo.is_empty() { "WORKING TREE" } else { a.repo }
++    ink(mut l, name, "1;36")
++    ink(mut l, a.branch, "35")
++    l.value
+ }
+
+ priv fn separator(cfg: Config) -> str {
+"#
+
+priv const DEMO_STAGED: str = r#"diff --git a/src/main.blood b/src/main.blood
+@@ -12,2 +12,3 @@ Usage   agent-panes [options]
+   --demo      Use synthetic data
++  --ascii     Replace icons with plain text
+   --help
+"#
+
+priv fn demo_removal(job: Chore) -> Removal {
+    Removal { phase: "ready", path: job.path.clone(), name: leaf(job.path), branch: "fix/paging",
+              risks: ["2 uncommitted changes will be lost: src/page.rs, notes.md"],
+              notes: ["Ignored files are deleted too: .env, target/",
+                      "claude is open here and idle"],
+              panes: [Agent { name: "claude" }], merged: "main" }
 }
 
 test "all supported frame sizes keep the footer and selected row visible" {
     for h in [4u64, 6, 8, 15, 16, 20, 32, 52] {
         let cfg = Config { height: h, color: false, width: 80, ascii: true }
-        let v = View { roster: demo_roster(cfg, 5000), preview: demo_preview(false) }
+        let v = View { roster: demo_roster(cfg, 5000), preview: Preview {} }
         refilter(mut v)
+        update_preview(mut v, demo_preview())
         v.cursor = 5
         let rows = frame(cfg, mut v, 5000)
         assert rows.len() == h && rows[h - 2].contains("6 / 6")
         assert std.text.join(rows, "\n").contains("opencode")
         for row in rows { assert std.text.str_width(row) <= 80 }
+    }
+}
+
+test "every focus, dialog and size fills exactly one frame" {
+    for h in [4u64, 5, 7, 8, 15, 16, 24, 52] {
+        for w in [10u64, 40, 64, 99, 100, 160] {
+            for focus in ["list", "files", "diff"] {
+                for phase in ["", "checking", "ready", "blocked"] {
+                    let cfg = Config { height: h, color: false, width: w, ascii: true }
+                    let v = View { roster: demo_roster(cfg, 5000) }
+                    refilter(mut v)
+                    update_preview(mut v, demo_preview())
+                    v.focus = focus.clone()
+                    v.removal = demo_removal(Chore { path: "/home/demo/code/.worktrees/atlas/page" })
+                    v.removal.phase = phase.clone()
+                    let rows = frame(cfg, mut v, 5000)
+                    assert rows.len() == h
+                    for row in rows { assert std.text.str_width(row) <= w }
+                    let text = std.text.join(rows, "\n")
+                    if phase == "ready" && w >= 64 { assert text.contains("D Delete anyway") && text.contains("will be lost") }
+                    if phase.is_empty() && focus == "diff" && w >= 64 && h >= 7 { assert text.contains("README.md") }
+                }
+            }
+        }
     }
 }

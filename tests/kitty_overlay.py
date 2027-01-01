@@ -96,6 +96,38 @@ def overlay_test(env, home, repo, worktree):
         assert Path(active_tab()["windows"][0]["cwd"]) == worktree
         print("ok  Kitty overlay, jump, cycle, live preview and new tab")
 
+        keys = lambda *names: remote("send-key", "--match", f"id:{overlay}", *names)
+        text = lambda value: remote("send-text", "--match", f"id:{overlay}", value)
+        overlay = launch("workspace", second)
+        wait_for(lambda: "hello.blood" in display())
+        keys("n")
+        wait_for(lambda: "New worktree in alpha" in display())
+        text("fix/login")
+        wait_for(lambda: "fix-login" in display())
+        keys("enter")
+        path = repo.parent / ".worktrees/alpha/fix-login"
+        wait_for(lambda: len(windows()) == 4 and Path(active_tab()["windows"][0]["cwd"]) == path)
+        created = active_tab()["windows"][0]
+        assert any("claude" in " ".join(p["cmdline"]) for p in created["foreground_processes"]), created
+
+        overlay = launch("workspace", second)
+        wait_for(lambda: "fix-login" in display())
+        keys("/")
+        text(str(path))
+        wait_for(lambda: "1 / 1" in display())
+        keys("tab")
+        keys("d")
+        wait_for(lambda: "Close 1 pane: claude" in display() and "Delete branch fix/login" in display())
+        keys("p", "b")
+        wait_for(lambda: "[x] p" in display() and "[x] b" in display())
+        text("D")
+        wait_for(lambda: "Deleted worktree fix-login" in display())
+        assert not path.exists()
+        wait_for(lambda: created["id"] not in [w["id"] for w in windows()])
+        keys("q")
+        wait_for(lambda: len(windows()) == 3)
+        print("ok  Kitty worktree with an agent, deletion and closed tab")
+
 
 if __name__ == "__main__":
     with fixture() as data:

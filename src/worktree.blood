@@ -10,7 +10,7 @@ priv struct Removal {
     risks: Vec<str> = [],
     notes: Vec<str> = [],
     ignored: str = "",
-    cramped: bool = false,
+    shown: bool = false,
     mark: str = "",
     dirty: bool = false,
     message: str = "",
@@ -33,6 +33,11 @@ priv struct Chore {
 
 priv fn blocked(path: str, message: str) -> Removal {
     Removal { phase: "blocked", path: path.clone(), name: clean(leaf(path)), message: message.clone() }
+}
+
+priv struct History {
+    known: bool = false,
+    lost: Vec<str> = [],
 }
 
 priv fn summarize(names: Vec<str>, limit: u64) -> str {
@@ -65,10 +70,9 @@ priv fn program_name(pid: u64) -> str needs { std.sys.Fs } { clean((std.sys.Fs.r
 priv fn agent_program(cfg: Config, pid: u64) -> str needs { std.sys.Fs } {
     let name = std.text.lower(program_name(pid))
     let words = (std.sys.Fs.read_text("/proc/$pid/cmdline") ?? "").split("\x00")
-    let first = std.text.lower(leaf(words[0]))
-    let script = if words.len() > 1 && matches(["node", "bun", "deno", "python", "python3"], first) { std.text.lower(leaf(words[1])) } else { "" }
+    let program = std.text.lower(command_name(words[0], if words.len() > 1 { words[1] } else { "" }))
     for agent in cfg.names {
-        if agent == name || agent == first || agent == script || (name.len() == 15 && agent.starts_with(name)) { return agent.clone() }
+        if agent == name || agent == program || (name.len() == 15 && agent.starts_with(name)) { return agent.clone() }
     }
     ""
 }
@@ -102,13 +106,11 @@ priv fn occupants(cfg: Config, path: str, agents: Vec<Agent>, mut r: Removal) ne
         let name = program_name(pid)
         if name.is_empty() || name == "agent-panes" { continue }
         let agent = agent_program(cfg, pid)
-        // An agent can run another one in the background. Only a direct child
-        // with the same name belongs to its launcher.
-        let caller = parent_process(pid)
-        if related && (agent.is_empty() || known.contains(pid) || (known.contains(caller) && agent_program(cfg, caller) == agent)) { continue }
+        // An agent can run another one in the background.
+        if known.contains(pid) || (related && agent.is_empty()) { continue }
         if !agent.is_empty() {
-            known.push(pid)
-            r.risks.push("$agent is open here and may still be working")
+            let risk = "$agent is open here and may still be working"
+            if !r.risks.contains(risk) { r.risks.push(risk) }
         } else if !others.contains(name) { others.push(name) }
     }
     if !others.is_empty() { r.notes.push("Also open here: ${summarize(others, 4)}") }
@@ -196,30 +198,24 @@ priv fn drop_branch(g: Git, r: Removal) -> str needs { std.sys.Process, Cancella
 
 // The history of a worktree disappears with it. It can be the only place that
 // still knows a commit, such as one made before switching to another branch.
-// The branch keeps its own history. Intermediate steps of a rebase are left out.
-priv fn forgotten(g: Git, branch: str) -> str needs { std.sys.Process, Cancellation, std.sys.Clock } {
-    let unknown = "Cannot check the history of this worktree for lost commits"
-    let log = git(g, ["log", "--no-show-signature", "-g", "--format=%H%x09%gs", "HEAD", "--"])
-    if log.limited || log.code != 0 { return unknown }
-    let input = Vec.new<str>()
-    let newer = ""
-    for row in log.text.lines() {
-        let .Ok(entry) = try std.text.split_once(row, "\t") else { return unknown }
-        let action = entry.after[0..(entry.after.find(": ") ?? entry.after.len())].clone()
-        if !(action.contains("rebase") && newer.contains("rebase") && !newer.contains("(start)")) { input.push(entry.before.clone()) }
-        newer = action
-    }
-    if !branch.is_empty() {
-        let kept = git(g, ["log", "--no-show-signature", "-g", "--format=^%H", "refs/heads/$branch", "--"])
-        if kept.limited || kept.code != 0 { return unknown }
-        input.push(kept.text.trim().clone())
-    }
+// The branch keeps its own history. Returns all such commits.
+priv fn forgotten(g: Git, branch: str) -> History needs { std.sys.Process, Cancellation, std.sys.Clock } {
+    let log = git(g, ["log", "--no-show-signature", "-g", "--format=%H", "HEAD", "--"])
+    if log.limited || log.code != 0 { return History {} }
     let search = g.clone()
-    search.input = "${std.text.join(input, "\n")}\n"
-    let lost = git(search, ["rev-list", "--ignore-missing", "--max-count=1", "--glob=refs/worktree/*",
-                            "--not", "--branches", "--tags", "--remotes", "--not", "--stdin"])
-    if lost.limited || lost.code != 0 { return unknown }
-    if lost.text.is_empty() { "" } else { "Commits that no branch or tag contains will be lost: ${prefix(lost.text, 8)}" }
+    search.input = log.text
+    if branch.is_empty() { search.input.push("HEAD\n") }
+    else {
+        let kept = git(g, ["log", "--no-show-signature", "-g", "--format=^%H", "refs/heads/$branch", "--"])
+        if kept.limited || kept.code != 0 { return History {} }
+        search.input.push(kept.text)
+    }
+    let found = git(search, ["rev-list", "--ignore-missing", "--glob=refs/worktree/*",
+                             "--not", "--branches", "--tags", "--remotes", "--not", "--stdin"])
+    if found.limited || found.code != 0 { return History {} }
+    let lost = Vec.new<str>()
+    for id in found.text.lines() { lost.push(id.clone()) }
+    History { known: true, lost }
 }
 
 // Git reports neither the contents of ignored directories nor repositories
@@ -278,11 +274,12 @@ priv fn inspect(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Can
         let .Ok(entry) = try std.text.split_once(row, "\t") else { continue }
         // Like Git without --force, also refuse submodules that were never checked out.
         if entry.before.contains(" 160000 ") { modules = true }
-        // A status skips files marked assume-unchanged or skip-worktree.
-        if !entry.before.starts_with("H ") && !entry.before.starts_with("M ")
-            && (!exact(entry.after) || (std.sys.Fs.exists(child(path, entry.after)) ?? true)) {
-            unchecked.push(entry.after.clone())
-        }
+        // A status skips files marked assume-unchanged, shown in lowercase, or
+        // skip-worktree. Only the latter are expected to be absent.
+        let tag = entry.before[0..1]
+        if matches(["H", "M"], tag) { continue }
+        let sparse = std.text.lower(tag) == "s" && exact(entry.after) && !(std.sys.Fs.exists(child(path, entry.after)) ?? true)
+        if !sparse { unchecked.push(entry.after.clone()) }
     }
     if modules || (std.sys.Fs.exists(child(linked_git(path), "modules")) ?? true) {
         return blocked(path, "Contains submodules. Delete it with git worktree remove --force.")
@@ -328,14 +325,15 @@ priv fn inspect(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Can
         records.push("$name ${stamp(child(path, name))}")
     }
     if !unchecked.is_empty() { r.risks.push("Changes in files that Git was told to skip will be lost: ${summarize(unchecked, 3)}") }
-    if p.branch.starts_with("detached ") {
-        // Other references can belong to this worktree and disappear with it.
-        let refs = git(g, ["for-each-ref", "--contains", "HEAD", "--count=1", "--format=%(refname)", "refs/heads", "refs/tags", "refs/remotes"])
-        if refs.code != 0 || refs.text.is_empty() { r.risks.push("The current commit is not on any branch or tag") }
-        else { let loss = forgotten(whole, ""); if !loss.is_empty() { r.risks.push(loss) } }
-    } else {
-        let loss = forgotten(whole, p.branch)
-        if !loss.is_empty() { r.risks.push(loss) }
+    let detached = p.branch.starts_with("detached ")
+    let history = forgotten(whole, if detached { "" } else { p.branch.clone() })
+    if !history.known { r.risks.push("Cannot check the history of this worktree for lost commits") }
+    if !history.lost.is_empty() {
+        let ids = Vec.new<str>()
+        for id in history.lost { records.push(id.clone()); ids.push(prefix(id, 8)) }
+        r.risks.push("${plural(ids.len(), "commit that is", "commits that are")} not on any branch or tag will be lost: ${summarize(ids, 3)}")
+    }
+    if !detached {
         let head = git(g, ["rev-parse", "HEAD"])
         if head.code == 0 { r.tip = head.text.trim() }
         let base = find_base(g, p)
@@ -419,13 +417,13 @@ priv fn removal_key(mut v: View, key: str) -> str {
     let phase = v.removal.phase
     if phase == "removing" { return "" }
     if matches(["\x1b", "n", "q"], key) { v.removal = Removal {}; return "" }
-    // Nobody can confirm warnings that are not on screen.
-    if phase == "ready" && !v.removal.cramped && key == (if v.removal.risks.is_empty() { "y" } else { "D" }) {
+    // Nobody can confirm a dialog that was not on screen as it is now.
+    if phase == "ready" && v.removal.shown && key == (if v.removal.risks.is_empty() { "y" } else { "D" }) {
         v.removal.phase = "removing"
         return "remove"
     }
-    if phase == "ready" && key == "p" && !v.removal.panes.is_empty() { v.removal.close = !v.removal.close }
-    if phase == "ready" && key == "b" && !v.removal.merged.is_empty() { v.removal.drop = !v.removal.drop }
+    if phase == "ready" && key == "p" && !v.removal.panes.is_empty() { v.removal.close = !v.removal.close; v.removal.shown = false }
+    if phase == "ready" && key == "b" && !v.removal.merged.is_empty() { v.removal.drop = !v.removal.drop; v.removal.shown = false }
     ""
 }
 
@@ -469,11 +467,13 @@ test "a worktree at risk needs the stronger key and only one confirmation" {
     v.removal = Removal { phase: "checking", path: "/code/x" }
     assert keypress(mut v, "y", "workspace") == "" && v.removal.phase == "checking"
     v.removal = Removal { phase: "ready", path: "/code/x", risks: ["1 uncommitted change will be lost"] }
+    assert keypress(mut v, "D", "workspace") == ""
+    let _ = frame(Config {}, mut v, 0)
     assert keypress(mut v, "y", "workspace") == "" && keypress(mut v, "\r", "workspace") == ""
     assert v.removal.phase == "ready" && keypress(mut v, "D", "workspace") == "remove"
     assert keypress(mut v, "D", "workspace") == "" && keypress(mut v, "\x1b", "workspace") == ""
     assert v.removal.phase == "removing"
-    v.removal = Removal { phase: "ready", path: "/code/x" }
+    v.removal = Removal { phase: "ready", path: "/code/x", shown: true }
     assert keypress(mut v, "D", "workspace") == "" && keypress(mut v, "y", "workspace") == "remove"
     v.removal = Removal { phase: "blocked", path: "/code/x" }
     assert keypress(mut v, "y", "workspace") == "" && keypress(mut v, "q", "workspace") == ""
@@ -489,7 +489,7 @@ test "a deletion cannot be confirmed while warnings do not fit" {
                               risks: ["one", "two", "three", "four"] }
         let text = std.text.join(frame(Config { height, width: 90, color: false, ascii: true }, mut v, 0), "\n")
         let whole = text.contains("! four") && text.contains(".env") && text.contains("D Delete anyway")
-        assert whole != v.removal.cramped && whole != text.contains("Enlarge the terminal") && whole == (height > 5)
+        assert whole == v.removal.shown && whole != text.contains("Enlarge the terminal") && whole == (height > 5)
         assert (keypress(mut v, "D", "workspace") == "remove") == whole
     }
 }
@@ -501,8 +501,9 @@ test "panes and a merged branch are only touched after they were selected" {
     assert !v.removal.close && !v.removal.drop
     v.removal.panes = [Agent { name: "codex", target: Target { id: "%3" } }]
     v.removal.merged = "main"
+    v.removal.shown = true
     for key in ["p", "b", "p"] { let _ = keypress(mut v, key, "workspace") }
-    assert !v.removal.close && v.removal.drop
+    assert !v.removal.close && v.removal.drop && keypress(mut v, "y", "workspace") == ""
     let text = ""
     for row in removal_rows(Config {}, v.removal) { text.push("${row.text}\n") }
     assert text.contains("[ ] p  Close 1 pane: codex") && text.contains("[x] b  Delete branch feat/x, merged into main")

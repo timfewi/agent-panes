@@ -309,6 +309,9 @@ def test_delete(env, home, repo):
     orphan = add("orphan", "--detach")
     git("commit", "-q", "--allow-empty", "-m", "orphan", cwd=orphan)
     git("update-ref", "refs/worktree/kept", "HEAD", cwd=orphan)
+    left = add("left", "--detach")
+    git("commit", "-q", "--allow-empty", "-m", "left behind", cwd=left)
+    git("checkout", "-q", "--detach", "main", cwd=left)
     unseen = add("unseen", "-bfeat/unseen")
     git("update-index", "--assume-unchanged", "src/hello.blood", cwd=unseen)
     (unseen / "src/hello.blood").write_text("edited")
@@ -329,6 +332,7 @@ def test_delete(env, home, repo):
             (spare, b"y", b"secret.local"),
             (dirty, b"D", b"notes.md"),
             (orphan, b"D", b"not on any branch"),
+            (left, b"D", b"no branch or tag contains will be lost"),
             (unseen, b"D", b"told to skip will be lost: src/hello.blood"),
             (used, b"D", b"gemini is open here"),
             (cut, b"D", b"custom-office-agent is open here"),
@@ -579,18 +583,19 @@ def test_nested(env, repo):
     run(env, "git", "update-index", "--assume-unchanged", b"caf\xe9", cwd=skipped)
     with open(skipped + b"/caf\xe9", "w") as file:
         file.write("edited")
-    with terminal(env, BIN, "repos", "--all", "--ascii") as t:
-        t.until(b"skipped")
-        delete_row(t, repo.parent / "skipped")
-        t.until(b"told to skip will be lost")
-        t.send(b"nq")
-        t.finish()
+    unnamed, root = add("unnamed"), add("root")
+    with open(os.fsencode(unnamed) + b"/caf\xe9", "w") as file:
+        file.write("new")
+    run(env, "git", "init", "-q", "--bare", root)
 
     for path, reason in (
         (clone, b"another repository: hidden/deep/project"),
         (bare, b"another repository: hidden/store"),
         (module, b"Contains submodules"),
         (bytes_name, b"another repository: hidden/caf"),
+        (repo.parent / "skipped", b"name is not UTF-8: caf"),
+        (unnamed, b"name is not UTF-8: caf"),
+        (root, b"another repository: ."),
     ):
         with terminal(env, BIN, "repos", "--all", "--ascii") as t:
             t.until(path.name.encode())
@@ -670,6 +675,19 @@ def test_races(env, home, mux):
     path = add("notes")
     (path / "drafts").mkdir()
     (path / "drafts/one.md").write_text("one")
+    # An ignored file counts as well. The branch still knows an amended commit.
+    local = add("local")
+    (repo / ".git/info/exclude").write_text("local.env\n")
+    (local / "local.env").write_text("one")
+    commit(env, local, "draft")
+    run(env, "git", "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-q", "--amend", "--allow-empty", "-m", "final", cwd=local)
+    with delete(env, local, [], *repos) as t:
+        (local / "local.env").write_text("changed")
+        t.send(b"y")
+        t.until(b"Something changed")
+        t.send(b"nq")
+        t.finish()
+
     for name in ("two.md", "one.md"):
         with delete(env, path, [], *repos, key=b"D Delete anyway") as t:
             (path / "drafts" / name).write_text("more")
@@ -740,10 +758,10 @@ def test_races(env, home, mux):
     script = f"{real} -C '{repo}' symbolic-ref refs/heads/feat/alias refs/heads/target"
     with after_removal(env, home, script) as patched, delete(patched, path, [b"b"], *repos) as t:
         t.send(b"y")
-        t.until(b"Branch feat/alias deleted")
+        t.until(b"Branch feat/alias is in use and was kept")
         t.send(b"q")
         t.finish()
-    assert git("branch", "--list", "target") and not git("branch", "--list", "feat/alias")
+    assert git("symbolic-ref", "refs/heads/feat/alias") == "refs/heads/target"
 
     # tmux lists the session with other windows first, so the dialog offers it.
     path = add("borrowed")

@@ -168,9 +168,13 @@ priv fn in_use(g: Git, branch: str) -> bool needs { std.sys.Process, Cancellatio
     let dirs: Vec<str> = [g.root.clone()]
     for entry in std.sys.Fs.list(group) ?? [] { dirs.push(child(group, entry.name)) }
     let name = "refs/heads/$branch"
-    // A checkout can also use the branch through another name for it.
-    let aliases = git(g, ["for-each-ref", "--format=%(symref)"])
-    if aliases.limited || aliases.code != 0 || aliases.text.lines().contains(name) { return true }
+    // A checkout can also use the branch through another name for it, and the
+    // branch itself can have become such a name.
+    let aliases = git(g, ["for-each-ref", "--format=%(refname) %(symref)"])
+    if aliases.limited || aliases.code != 0 { return true }
+    for row in aliases.text.lines() {
+        if row.ends_with(" $name") || (row.starts_with("$name ") && row != "$name ") { return true }
+    }
     for dir in dirs {
         if first_line(child(dir, "HEAD")) == "ref: $name" || first_line(child(dir, "BISECT_START")) == branch { return true }
         for state in ["rebase-merge", "rebase-apply"] { if first_line(child(child(dir, state), "head-name")) == name { return true } }
@@ -190,17 +194,47 @@ priv fn drop_branch(g: Git, r: Removal) -> str needs { std.sys.Process, Cancella
     " Branch ${r.branch} deleted, was ${prefix(r.tip, 8)}."
 }
 
+// The history of a worktree disappears with it. It can be the only place that
+// still knows a commit, such as one made before switching to another branch.
+// The branch keeps its own history. Intermediate steps of a rebase are left out.
+priv fn forgotten(g: Git, branch: str) -> str needs { std.sys.Process, Cancellation, std.sys.Clock } {
+    let unknown = "Cannot check the history of this worktree for lost commits"
+    let log = git(g, ["log", "--no-show-signature", "-g", "--format=%H%x09%gs", "HEAD", "--"])
+    if log.limited || log.code != 0 { return unknown }
+    let input = Vec.new<str>()
+    let newer = ""
+    for row in log.text.lines() {
+        let .Ok(entry) = try std.text.split_once(row, "\t") else { return unknown }
+        let action = entry.after[0..(entry.after.find(": ") ?? entry.after.len())].clone()
+        if !(action.contains("rebase") && newer.contains("rebase") && !newer.contains("(start)")) { input.push(entry.before.clone()) }
+        newer = action
+    }
+    if !branch.is_empty() {
+        let kept = git(g, ["log", "--no-show-signature", "-g", "--format=^%H", "refs/heads/$branch", "--"])
+        if kept.limited || kept.code != 0 { return unknown }
+        input.push(kept.text.trim().clone())
+    }
+    let search = g.clone()
+    search.input = "${std.text.join(input, "\n")}\n"
+    let lost = git(search, ["rev-list", "--ignore-missing", "--max-count=1", "--glob=refs/worktree/*",
+                            "--not", "--branches", "--tags", "--remotes", "--not", "--stdin"])
+    if lost.limited || lost.code != 0 { return unknown }
+    if lost.text.is_empty() { "" } else { "Commits that no branch or tag contains will be lost: ${prefix(lost.text, 8)}" }
+}
+
 // Git reports neither the contents of ignored directories nor repositories
 // inside them, but deletes both. Returns a reason to refuse, or nothing.
 priv fn nested(path: str) -> str needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs } {
-    let found = run("find", [path.clone(), "-ignore_readdir_race", "-mindepth", "2", "-name", ".git", "-print0", "-prune",
+    let found = run("find", [path.clone(), "-ignore_readdir_race", "-mindepth", "1", "-name", ".git", "-print0", "-prune",
                              "-o", "-name", "HEAD", "-print0"], 10000, 1048576)
     for name in found.text.split("\x00") {
         let dir = parent(name)
-        if dir == path || !below(dir, path) { continue }
+        if name == child(path, ".git") || !below(dir, path) { continue }
         // Without a .git entry, only the layout identifies a bare repository.
         let bare = !exact(dir) || (std.sys.Fs.exists(child(dir, "objects")) ?? true) && (std.sys.Fs.exists(child(dir, "refs")) ?? true)
-        if leaf(name) == ".git" || (leaf(name) == "HEAD" && bare) { return "Contains another repository: ${clean(dir[path.len() + 1..])}" }
+        if leaf(name) == ".git" || (leaf(name) == "HEAD" && bare) {
+            return "Contains another repository: ${if dir == path { "." } else { clean(dir[path.len() + 1..]) }}"
+        }
     }
     if found.limited || found.code != 0 { "Cannot search all directories for other repositories" } else { "" }
 }
@@ -272,12 +306,13 @@ priv fn inspect(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Can
     let records = Vec.new<str>()
     for row in status.text.split("\x00") {
         if row.len() < 4 || !row.is_char_boundary(3) { continue }
-        if row.starts_with("!! ") { ignored.push(row[3..].clone()) }
-        else {
-            let name = row[3..].clone()
-            records.push("$row ${stamp(child(path, name))}")
-            changed.push(name)
-        }
+        let name = row[3..].clone()
+        // Later changes to a file that cannot be addressed would go unnoticed.
+        if !exact(name) { return blocked(path, "Cannot check a file whose name is not UTF-8: ${clean(name)}") }
+        let hidden = row.starts_with("!! ")
+        // Git only names an ignored directory, which a build can change all the time.
+        records.push(if hidden && name.ends_with("/") { row.clone() } else { "$row ${stamp(child(path, name))}" })
+        if hidden { ignored.push(name) } else { changed.push(name) }
     }
     r.dirty = !changed.is_empty()
     if r.dirty { r.risks.push("${plural(changed.len(), "uncommitted change", "uncommitted changes")} will be lost: ${summarize(changed, 3)}") }
@@ -288,13 +323,19 @@ priv fn inspect(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Can
         let .Ok(entry) = try std.text.split_once(row, "\t") else { continue }
         if lost.contains(entry.after) { records.push(row.clone()) }
     }
-    for name in unchecked { records.push("$name ${stamp(child(path, name))}") }
+    for name in unchecked {
+        if !exact(name) { return blocked(path, "Cannot check a file whose name is not UTF-8: ${clean(name)}") }
+        records.push("$name ${stamp(child(path, name))}")
+    }
     if !unchecked.is_empty() { r.risks.push("Changes in files that Git was told to skip will be lost: ${summarize(unchecked, 3)}") }
     if p.branch.starts_with("detached ") {
         // Other references can belong to this worktree and disappear with it.
         let refs = git(g, ["for-each-ref", "--contains", "HEAD", "--count=1", "--format=%(refname)", "refs/heads", "refs/tags", "refs/remotes"])
         if refs.code != 0 || refs.text.is_empty() { r.risks.push("The current commit is not on any branch or tag") }
+        else { let loss = forgotten(whole, ""); if !loss.is_empty() { r.risks.push(loss) } }
     } else {
+        let loss = forgotten(whole, p.branch)
+        if !loss.is_empty() { r.risks.push(loss) }
         let head = git(g, ["rev-parse", "HEAD"])
         if head.code == 0 { r.tip = head.text.trim() }
         let base = find_base(g, p)
@@ -313,7 +354,7 @@ priv fn inspect(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Can
     let agents = if cfg.mode == "repos" || cfg.backend == "kitty" { job.agents.clone() } else { agents_now(discover(cfg), path, job.agents) }
     occupants(cfg, path, agents, mut r)
     panes_in(cfg, path, agents, mut r)
-    r.mark = std.text.join([p.branch.clone(), std.text.join(records, "\x00"), std.text.join(ignored, "\x00"), std.text.join(r.risks, "\x00")], "\x01")
+    r.mark = std.text.join([p.branch.clone(), std.text.join(records, "\x00"), std.text.join(r.risks, "\x00")], "\x01")
     r
 }
 
@@ -396,7 +437,7 @@ priv fn removal_rows(cfg: Config, r: Removal) -> Vec<DialogRow> {
     let strong = if r.risks.is_empty() { "1;36" } else { "1;31" }
     let rows: Vec<DialogRow> = [
         DialogRow { text: "Delete worktree ${r.name}?", color: strong, vital: true },
-        DialogRow { text: short_path(r.path, cfg.home), color: "34" },
+        DialogRow { text: short_path(r.path, cfg.home), color: "34", vital: true },
         DialogRow {},
     ]
     for text in r.risks { rows.push(DialogRow { text: "! $text", color: "31", vital: true }) }

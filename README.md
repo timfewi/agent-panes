@@ -195,21 +195,24 @@ Select a row with an entry in the WORKTREE column and press `d`. The dialog
 checks the checkout first and lists what would be lost.
 
 - Press `y` if nothing is at risk. Uncommitted changes, commits that are not on
-  any branch and agents that may still be working need an uppercase `D`.
+  any branch and agents that may still be working need an uppercase `D`. This
+  includes commits that only the history of this worktree still knows.
 - The branch and its commits are kept by default. Ignored files such as `.env` or build
   output are deleted with the directory, so the dialog names them.
 - The state is checked again after you confirm. If something changed in the
   meantime, the dialog asks once more.
 - The main checkout, locked worktrees, worktrees with submodules and worktrees
   that contain another repository or worktree are refused. This includes
-  repositories in ignored directories.
+  repositories in ignored directories. Changed or ignored files whose names are
+  not UTF-8 are refused too, because later edits to them would go unnoticed.
+- A terminal that is too small for all warnings has to be enlarged first.
 - Press `p` to close the panes in this worktree as well. Without it they stay
   open in a directory that no longer exists. The last pane of a tmux session
   always stays open. On Kitty only windows with an agent can be closed.
 - Press `b` to delete the branch too. This is only offered if all its commits
   are on the main branch. Squash merges are not recognized. The branch stays
   if it or the main branch moves before the deletion, or if another worktree
-  uses it.
+  or reference uses it. Like `git branch -d`, this also drops its reflog.
 
 ## Commands and data
 

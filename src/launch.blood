@@ -1,0 +1,122 @@
+namespace panes
+
+// tmux expands formats even when -c is passed as one literal argv item.
+// Runs of '#' before '[' are already literal.
+priv fn tmux_directory(path: str) -> str {
+    let out = ""
+    let hashes = 0u64
+    for c in path.chars() {
+        if c == 35 { hashes = hashes + 1; continue }
+        if hashes > 0 {
+            out.push(std.text.repeat(if c == 91 { "#" } else { "##" }, hashes))
+            hashes = 0
+        }
+        std.text.push_scalar(mut out, c)
+    }
+    out.push(std.text.repeat("##", hashes))
+    out
+}
+
+// A final ';' separates tmux commands, even inside an argument.
+priv fn tmux_word(word: str) -> str {
+    if word.ends_with(";") { "${word[0..word.len() - 1]}\\;" } else { word.clone() }
+}
+
+// Open a tmux window or a Kitty tab and return its ID.
+priv fn new_window(cfg: Config, dir: str, command: Vec<str>) -> Option<str>
+    needs { std.sys.Process, Cancellation, std.sys.Clock } {
+    let result = Capture {}
+    if cfg.backend == "kitty" {
+        let args: Vec<str> = ["@", "launch", "--type=tab", "--cwd", dir.clone()]
+        for word in command { args.push(word.clone()) }
+        result = kitten(args, 4096)
+    } else {
+        let args: Vec<str> = ["new-window", "-P", "-F", "#{pane_id}", "-c", tmux_word(tmux_directory(dir))]
+        if !cfg.session.is_empty() { args.push("-t"); args.push("${cfg.session}:") }
+        // tmux hands a single argument to a shell but runs several directly.
+        if command.len() == 1 { args.push("env") }
+        for word in command { args.push(tmux_word(word)) }
+        result = run("tmux", move args, 1200, 4096)
+    }
+    if result.code == 0 { .Some(result.text.trim()) } else { .None }
+}
+
+priv fn checkout_ok(cfg: Config, path: str) -> bool needs { std.sys.Fs } {
+    !path.is_empty() && (std.sys.Fs.resolve(path) ?? "") == path && below(path, cfg.root) && place(path).root == path
+}
+
+// The functions below return an explanation, or nothing after a success.
+priv fn launch_repo(cfg: Config, path: str, lazygit: bool) -> str needs { std.sys.Process, Cancellation, std.sys.Fs, std.sys.Clock } {
+    if !checkout_ok(cfg, path) { return "No checkout below the code root" }
+    let command: Vec<str> = []
+    if lazygit {
+        command.push(program(cfg, "lazygit"))
+        if command[0].is_empty() { return "lazygit is not installed" }
+    }
+    if new_window(cfg, path, command).is_some() { "" } else { "Could not open a new window" }
+}
+
+// Split a setting like a shell does, without running anything it contains.
+priv fn words(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let word = ""
+    let open = false
+    let escaped = false
+    let quote = std.text.Char(0)
+    for c in s.chars() {
+        if escaped {
+            escaped = false
+            if quote == 34 && c != 34 && c != 92 { word.push("\\") }
+            std.text.push_scalar(mut word, c)
+        } else if c == 92 && quote != 39 { escaped = true; open = true }
+        else if quote != 0 { if c == quote { quote = std.text.Char(0) } else { std.text.push_scalar(mut word, c) } }
+        else if c == 34 || c == 39 { quote = c; open = true }
+        else if c == 32 || c == 9 || c == 10 { if open { out.push(word.clone()); word = ""; open = false } }
+        else { std.text.push_scalar(mut word, c); open = true }
+    }
+    if quote != 0 || escaped { return [] }
+    if open { out.push(word) }
+    out
+}
+
+priv fn open_editor(cfg: Config, root: str, file: str) -> str needs { std.sys.Process, Cancellation, std.sys.Fs, std.sys.Clock } {
+    let command = words(cfg.editor)
+    if command.is_empty() { return "Set VISUAL or EDITOR to open files" }
+    if !command[0].contains("/") { command[0] = program(cfg, command[0]) }
+    if command[0].is_empty() { return "The editor in VISUAL or EDITOR is not installed" }
+    if !checkout_ok(cfg, root) { return "No checkout below the code root" }
+    let path = if file.is_empty() { root.clone() } else { child(root, file) }
+    if !exact(path) { return "The file name is not valid UTF-8" }
+    if !(std.sys.Fs.exists(path) ?? false) { return "This file no longer exists" }
+    command.push(path)
+    if new_window(cfg, root, command).is_some() { "" } else { "Could not open a new window" }
+}
+
+priv fn program(cfg: Config, name: str) -> str needs { std.sys.Fs } {
+    for dir in cfg.path.split(":") {
+        if dir.starts_with("/") && (std.sys.Fs.exists(child(dir, name)) ?? false) { return child(dir, name) }
+    }
+    ""
+}
+
+// tmux types the name into a normal shell, so the user's shell setup applies
+// and the window survives the agent. Kitty keeps the tab open with --hold.
+priv fn start_agent(cfg: Config, dir: str, agent: str) -> bool needs { std.sys.Process, Cancellation, std.sys.Fs, std.sys.Clock } {
+    if agent.is_empty() { return new_window(cfg, dir, []).is_some() }
+    if cfg.backend == "kitty" { return new_window(cfg, dir, ["--hold", program(cfg, agent)]).is_some() }
+    let .Some(pane) = new_window(cfg, dir, []) else { return false }
+    if !id_ok(pane, "%") { return false }
+    run("tmux", ["send-keys", "-t", pane.clone(), "-l", "--", agent.clone(), ";", "send-keys", "-t", pane.clone(), "Enter"], 1200, 4096).code == 0
+}
+
+test "editor settings are split into words and never evaluated" {
+    assert words("  'note editor'  --wait ") == ["note editor", "--wait"]
+    assert words(r#"nvim -c "set \"x\" \d" a\ b ''"#) == ["nvim", "-c", r#"set "x" \d"#, "a b", ""]
+    assert words("vi; rm -rf $$HOME `id`") == ["vi;", "rm", "-rf", "$$HOME", "`id`"]
+    assert words("vi 'open").is_empty() && words(" ").is_empty()
+}
+
+test "tmux expansions and trailing semicolons are literal" {
+    assert tmux_directory("/a/#{pane_id}/##[test]/foo;") == "/a/##{pane_id}/##[test]/foo;"
+    assert tmux_word("/a/foo;") == "/a/foo\\;" && tmux_word("/a;b") == "/a;b"
+}

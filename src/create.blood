@@ -1,0 +1,133 @@
+namespace panes
+
+// A new worktree on a new branch, with an agent in its own window.
+priv struct Draft {
+    phase: str = "",
+    root: str = "",
+    repo: str = "",
+    branch: str = "",
+    bases: Vec<Base> = [],
+    base: u64 = 0,
+    agents: Vec<str> = [],
+    agent: u64 = 0,
+    path: str = "",
+    message: str = "",
+}
+
+// Without a base branch in the preview the new branch starts at the current one.
+priv fn starting_points(branch: str, preview: Preview) -> Vec<Base> {
+    let own = Base { name: branch.clone(), refname: "HEAD" }
+    if preview.base.name.is_empty() { return [own] }
+    if "origin/$branch" == preview.base.name { [own, preview.base.clone()] } else { [preview.base.clone(), own] }
+}
+
+// The base branch arrives with the preview, possibly after the dialog opened.
+priv fn update_draft(mut v: View) {
+    let p = current(v).place
+    if v.draft.phase != "editing" || v.draft.bases.len() > 1 || v.draft.root != p.root { return }
+    v.draft.bases = starting_points(p.branch, v.preview)
+}
+
+priv fn new_draft(cfg: Config, a: Agent, preview: Preview) -> Draft needs { std.sys.Fs } {
+    let agents = Vec.new<str>()
+    if cfg.names.contains(std.text.lower(a.name)) { agents.push(std.text.lower(a.name)) }
+    for name in cfg.names {
+        if !agents.contains(name) && (cfg.demo || !program(cfg, name).is_empty()) { agents.push(name.clone()) }
+    }
+    // The empty entry opens a shell only.
+    agents.push("")
+    Draft { phase: "editing", root: a.place.root.clone(), repo: a.place.repo.clone(),
+            bases: starting_points(a.place.branch, preview), agents }
+}
+
+priv fn draft_path(cfg: Config, d: Draft) -> str {
+    child(child(child(cfg.root, ".worktrees"), d.repo), d.branch.replace("/", "-"))
+}
+
+priv fn draft_key(mut v: View, key: str) -> str {
+    if key == "\x03" { return "quit" }
+    if v.draft.phase != "editing" { return "" }
+    v.draft.message = ""
+    match key {
+        "\x1b" => { v.draft = Draft {} },
+        "\t" => { v.draft.agent = (v.draft.agent + 1) % v.draft.agents.len() },
+        "\x1b[A" | "\x1b[B" => { v.draft.base = (v.draft.base + 1) % v.draft.bases.len() },
+        "\r" | "\n" => {
+            if v.draft.branch.is_empty() { v.draft.message = "Type a branch name"; return "" }
+            v.draft.phase = "creating"
+            return "create"
+        },
+        " " => { v.draft.branch = edit(v.draft.branch, "-") },
+        _ => { v.draft.branch = edit(v.draft.branch, key) },
+    }
+    ""
+}
+
+priv fn git_reason(text: str) -> str {
+    let last = ""
+    for row in text.lines() {
+        for mark in ["fatal: ", "error: "] { if row.starts_with(mark) { return clean(row[mark.len()..]) } }
+        if !row.trim().is_empty() { last = clean(row) }
+    }
+    last
+}
+
+// This is the user's own git worktree add. Unlike the previews it runs with
+// their Git settings, so hooks and filters such as Git LFS work as usual.
+priv fn create(cfg: Config, draft: Draft) -> Draft needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs } {
+    let d = draft.clone()
+    d.phase = "editing"
+    if !checkout_ok(cfg, d.root) { d.message = "This checkout is not available below the code root"; return d }
+    if d.branch.starts_with("-") || clean(d.repo) != d.repo || d.repo.is_empty() || d.repo.starts_with(".") { d.message = "This name cannot be used"; return d }
+    let path = draft_path(cfg, d)
+    if std.path.normalize(path) != path { d.message = "This name cannot be used"; return d }
+    if std.sys.Fs.exists(path) ?? true { d.message = "${short_path(path, cfg.home)} already exists"; return d }
+    // An existing parent can be a link to a place outside the code root.
+    let base = parent(path)
+    loop {
+        if (try std.sys.Fs.lstat(base)).is_ok() || base == "/" { break }
+        base = parent(base)
+    }
+    if !below(std.sys.Fs.resolve(base) ?? "", cfg.root) { d.message = "${short_path(base, cfg.home)} leads outside the code root"; return d }
+    let cmd = std.sys.command("git")
+    cmd.env = .Some(cfg.user_env.clone())
+    cmd.args = ["-C", d.root.clone(), "worktree", "add", "--no-track", "-b", d.branch.clone(), "--", path.clone(), d.bases[d.base].refname.clone()]
+    cmd.timeout_ns = 600000000000
+    let result = capture(cmd, 524288, true, .MergeStdout, "")
+    if result.limited { d.message = "Git did not finish in time"; return d }
+    if result.code != 0 { d.message = git_reason(result.text); return d }
+    d.phase = "done"
+    d.path = path
+    d
+}
+
+priv fn draft_rows(cfg: Config, d: Draft) -> Vec<DialogRow> {
+    let agent = if d.agents[d.agent].is_empty() { "none, open a shell" } else { d.agents[d.agent].clone() }
+    let cursor = icon(cfg, "▏", "_")
+    let busy = d.phase == "creating"
+    [
+        DialogRow { text: "New worktree in ${d.repo}", color: "1;36", vital: true },
+        DialogRow { text: short_path(draft_path(cfg, d), cfg.home), color: "34" },
+        DialogRow {},
+        DialogRow { text: "Branch   ${suffix(d.branch, 60)}$cursor", color: "1;32", vital: true },
+        DialogRow { text: "From     ${d.bases[d.base].name}" },
+        DialogRow { text: "Agent    $agent" },
+        DialogRow { text: d.message.clone(), color: "33" },
+        DialogRow { text: if busy { "Creating..." } else { "Enter Create    Tab Agent    Up/Down From    Esc Cancel" }, color: "1;36", vital: true },
+    ]
+}
+
+test "a worktree draft collects branch, base and agent" {
+    let a = Agent { name: "claude", place: Place { root: "/code/x", repo: "x", branch: "feat/old" } }
+    let preview = Preview { base: Base { name: "main", refname: "refs/heads/main" } }
+    let v = View { roster: Roster {} }
+    v.draft = Draft { phase: "editing", repo: "x", bases: starting_points(a.place.branch, preview), agents: ["claude", "codex", ""] }
+    assert v.draft.bases[0].name == "main" && v.draft.bases[1].refname == "HEAD"
+    assert starting_points("main", Preview { base: Base { name: "origin/main" } })[0].refname == "HEAD"
+    assert keypress(mut v, "\r", "workspace") == "" && v.draft.message == "Type a branch name"
+    for key in ["f", "i", "x", "/", "q", " ", "d", "\t", "\x1b[B"] { assert keypress(mut v, key, "workspace") == "" }
+    assert v.draft.branch == "fix/q-d" && v.draft.agents[v.draft.agent] == "codex" && v.draft.base == 1
+    assert draft_path(Config { root: "/code" }, v.draft) == "/code/.worktrees/x/fix-q-d"
+    assert keypress(mut v, "\r", "workspace") == "create" && keypress(mut v, "\r", "workspace") == ""
+    assert git_reason("Preparing worktree\nfatal: a branch named 'x' already exists\n") == "a branch named 'x' already exists"
+}

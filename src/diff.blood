@@ -1,0 +1,240 @@
+namespace panes
+
+@derive(Copy, std.Eq)
+priv enum DiffKind { Commit, File, Hunk, Added, Removed, Same, Note }
+
+// One display row. The marked byte range holds the part of a line that
+// differs from its counterpart on the other side of the change.
+priv struct DiffRow {
+    kind: DiffKind,
+    text: str = "",
+    label: str = "",
+    number: u64 = 0,
+    added: u64 = 0,
+    removed: u64 = 0,
+    from: u64 = 0,
+    to: u64 = 0,
+}
+
+@derive(Copy)
+priv struct Span {
+    start: u64 = 0,
+    count: u64 = 0,
+}
+
+// Hunk ranges look like "-12,4" and omit a count of one.
+priv fn span(s: str) -> Span {
+    if s.len() < 2 { return Span {} }
+    let .Ok(pair) = try std.text.split_once(s[1..], ",") else {
+        return Span { start: number(s[1..]), count: 1 }
+    }
+    Span { start: number(pair.before), count: number(pair.after) }
+}
+
+// Git quotes paths with control characters, quotes or backslashes. Restore
+// the original path, as it appears in a status record.
+priv fn unquote(s: str) -> str {
+    if !s.starts_with("\"") || !s.ends_with("\"") || s.len() < 2 { return s.clone() }
+    let out = ""
+    let escaped = false
+    let digits = 0u64
+    let code = 0u32
+    for c in s[1..s.len() - 1].chars() {
+        if digits > 0 {
+            code = code * 8 + c - 48
+            digits = digits - 1
+            if digits == 0 { std.text.push_scalar(mut out, code) }
+        } else if escaped {
+            escaped = false
+            if c >= 48 && c <= 51 { code = c - 48; digits = 2; continue }
+            std.text.push_scalar(mut out, match c { 97 => 7, 98 => 8, 102 => 12, 110 => 10, 114 => 13, 116 => 9, 118 => 11, _ => c })
+        } else if c == 92 { escaped = true }
+        else { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+// Renames are disabled and prefixes are fixed, so both halves name one path.
+priv fn header_path(row: str) -> str {
+    if row.starts_with("diff --cc ") { return unquote(row[10..].clone()) }
+    let rest = row["diff --git ".len()..]
+    let half = rest.len() / 2
+    if half == 0 || rest.byte(half) != 32 { return rest.clone() }
+    let right = rest[half + 1..]
+    if right.starts_with("\"b/") { return unquote("\"${right[3..]}") }
+    std.text.strip_prefix(right, "b/") ?? right.clone()
+}
+
+priv fn content(row: str, skip: u64) -> str {
+    let end = row.floor_char_boundary(std.num.min(2048, row.len()))
+    if end <= skip || !row.is_char_boundary(skip) { return "" }
+    clean(row[skip..end].clone().replace("\t", "    "))
+}
+
+// Track hunk sizes so a removed line such as "-- title" is never mistaken
+// for a file header. Returns false once the row limit has been reached.
+priv fn parse_diff(raw: str, area: str, limit: u64, mut out: Vec<DiffRow>) -> bool {
+    let first = out.len()
+    let file = first
+    let old = Span {}
+    let fresh = Span {}
+    let combined = false
+    for row in raw.lines() {
+        if out.len() - first >= limit { mark_changes(mut out, first); return false }
+        if old.count > 0 || fresh.count > 0 {
+            let sign = if row.is_empty() { 32u8 } else { row.byte(0) }
+            if sign == 43 {
+                out.push(DiffRow { kind: .Added, text: content(row, 1), number: fresh.start })
+                fresh = Span { start: fresh.start + 1, count: if fresh.count > 0 { fresh.count - 1 } else { 0 } }
+                out[file].added = out[file].added + 1
+            } else if sign == 45 {
+                out.push(DiffRow { kind: .Removed, text: content(row, 1), number: old.start })
+                old = Span { start: old.start + 1, count: if old.count > 0 { old.count - 1 } else { 0 } }
+                out[file].removed = out[file].removed + 1
+            } else if sign != 92 {
+                out.push(DiffRow { kind: .Same, text: content(row, 1), number: fresh.start })
+                old = Span { start: old.start + 1, count: if old.count > 0 { old.count - 1 } else { 0 } }
+                fresh = Span { start: fresh.start + 1, count: if fresh.count > 0 { fresh.count - 1 } else { 0 } }
+            }
+            continue
+        }
+        if row.starts_with("diff --git ") || row.starts_with("diff --cc ") {
+            combined = row.starts_with("diff --cc ")
+            file = out.len()
+            out.push(DiffRow { kind: .File, text: header_path(row), label: if combined { "conflict" } else { area.clone() } })
+        } else if out.len() == first || row.starts_with("* Unmerged path ") { continue }
+        else if row.starts_with("@@@") { out.push(DiffRow { kind: .Hunk }) }
+        else if combined && out[out.len() - 1].kind != .File {
+            let sides = row[0..row.floor_char_boundary(std.num.min(2, row.len()))]
+            let kind = if sides.contains("+") { DiffKind.Added } else if sides.contains("-") { DiffKind.Removed } else { DiffKind.Same }
+            if kind == .Added { out[file].added = out[file].added + 1 }
+            if kind == .Removed { out[file].removed = out[file].removed + 1 }
+            out.push(DiffRow { kind, text: content(row, 2) })
+        } else if row.starts_with("@@ ") {
+            let parts = row.split(" ")
+            if parts.len() < 4 { continue }
+            old = span(parts[1])
+            fresh = span(parts[2])
+            let context = std.text.split_once(row[3..], "@@") ?? std.text.Pair { before: "", after: "" }
+            let title = content(context.after, 0).trim()
+            if fresh.start > 1 || !title.is_empty() { out.push(DiffRow { kind: .Hunk, text: title }) }
+        } else if row.starts_with("new file mode") { out[file].label = "$area, new" }
+        else if row.starts_with("deleted file mode") { out[file].label = "$area, deleted" }
+        else if row.starts_with("new mode ") { out.push(DiffRow { kind: .Note, text: "File mode changed to ${clean(row[9..])}" }) }
+        else if row.starts_with("Binary files ") { out.push(DiffRow { kind: .Note, text: "Binary file changed" }) }
+    }
+    mark_changes(mut out, first)
+    true
+}
+
+// Pair equally long runs of removed and added lines.
+priv fn mark_changes(mut rows: Vec<DiffRow>, first: u64) {
+    let i = first
+    loop {
+        if i >= rows.len() { break }
+        let start = i
+        loop {
+            if i >= rows.len() || rows[i].kind != .Removed { break }
+            i = i + 1
+        }
+        let middle = i
+        loop {
+            if i >= rows.len() || rows[i].kind != .Added { break }
+            i = i + 1
+        }
+        if i == start { i = i + 1; continue }
+        if middle - start != i - middle { continue }
+        for n in 0..middle - start { mark_pair(mut rows, start + n, middle + n) }
+    }
+}
+
+priv fn mark_pair(mut rows: Vec<DiffRow>, left: u64, right: u64) {
+    let a = rows[left].text.clone()
+    let b = rows[right].text.clone()
+    let size = std.num.min(a.len(), b.len())
+    let head = 0u64
+    loop {
+        if head >= size || a.byte(head) != b.byte(head) { break }
+        head = head + 1
+    }
+    head = std.num.min(a.floor_char_boundary(head), b.floor_char_boundary(head))
+    let tail = 0u64
+    loop {
+        if tail >= size - head || a.byte(a.len() - 1 - tail) != b.byte(b.len() - 1 - tail) { break }
+        tail = tail + 1
+    }
+    loop {
+        if tail == 0 || (a.is_char_boundary(a.len() - tail) && b.is_char_boundary(b.len() - tail)) { break }
+        tail = tail - 1
+    }
+    // Lines without common words read better without a marked range.
+    if a[0..head].trim().is_empty() && a[a.len() - tail..].trim().is_empty() { return }
+    rows[left].from = head
+    rows[left].to = a.len() - tail
+    rows[right].from = head
+    rows[right].to = b.len() - tail
+}
+
+priv fn diff_cell(cfg: Config, row: DiffRow, mut l: Line) {
+    if row.kind == .File {
+        ink(mut l, "${icon(cfg, "", "-")}  ${clean(row.text)}", "1;36")
+        ink(mut l, "  ${row.label}", "35")
+        if row.added > 0 { ink(mut l, "  +${row.added}", "32") }
+        if row.removed > 0 { ink(mut l, "  -${row.removed}", "31") }
+        ink(mut l, " ", "")
+        let rest = l.room
+        ink(mut l, std.text.repeat(icon(cfg, "─", "-"), rest), "90")
+        return
+    }
+    if row.kind == .Hunk {
+        ink(mut l, "  ${icon(cfg, "···", "...")}  ${row.text}", "34")
+        return
+    }
+    if row.kind == .Commit {
+        ink(mut l, "  ${row.label}  ", "33")
+        ink(mut l, row.text, "")
+        return
+    }
+    if row.kind == .Note {
+        ink(mut l, "       ${row.text}", "33")
+        return
+    }
+    let gutter = ""
+    if row.number > 0 { std.text.push_u64_pad_start(mut gutter, row.number, 5, std.text.Char(32)) } else { gutter.push("     ") }
+    ink(mut l, gutter, "90")
+    let color = if row.kind == .Added { "32" } else if row.kind == .Removed { "31" } else { "" }
+    ink(mut l, if row.kind == .Added { " + " } else if row.kind == .Removed { " - " } else { "   " }, color)
+    if row.to <= row.from { ink(mut l, row.text, color); return }
+    ink(mut l, row.text[0..row.from], color)
+    ink(mut l, row.text[row.from..row.to], "7;$color")
+    ink(mut l, row.text[row.to..], color)
+}
+
+test "diff rows number lines and ignore lookalike headers" {
+    let raw = "diff --git a/src/a b.sql b/src/a b.sql\nindex 1..2 100644\n--- a/src/a b.sql\n+++ b/src/a b.sql\n@@ -3,3 +3,3 @@ create table\n keep\n--- old title\n+++ new title\n last\n\\ No newline at end of file\ndiff --git a/new b/new\nnew file mode 100644\n--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+x\n"
+    let rows = Vec.new<DiffRow>()
+    assert parse_diff(raw, "edited", 100, mut rows)
+    assert rows[0].text == "src/a b.sql" && rows[0].added == 1 && rows[0].removed == 1
+    assert rows[1].kind == .Hunk && rows[1].text == "create table"
+    assert rows[3].kind == .Removed && rows[3].text == "-- old title" && rows[3].number == 4
+    assert rows[4].kind == .Added && rows[4].text == "++ new title" && rows[4].number == 4
+    assert rows[6].kind == .File && rows[6].label == "edited, new"
+    assert rows[7].kind == .Added && rows[7].number == 1 && rows.len() == 8
+}
+
+test "only the differing middle of a changed line is marked" {
+    let rows = Vec.new<DiffRow>()
+    let _ = parse_diff("diff --git a/x b/x\n@@ -1,2 +1,2 @@\n-let größe = 1\n-alpha\n+let größen = 1\n+zulu\n", "edited", 100, mut rows)
+    assert rows[1].from == rows[1].to
+    assert rows[3].text[rows[3].from..rows[3].to] == "n"
+    assert rows[2].from == rows[2].to && rows[4].from == rows[4].to
+}
+
+test "conflicts and quoted paths stay readable" {
+    let rows = Vec.new<DiffRow>()
+    let _ = parse_diff("diff --cc a\nindex 1,2..0\n--- a/a\n+++ b/a\n@@@ -1,1 -1,1 +1,5 @@@\n++<<<<<<< HEAD\n +y\n  same\n* Unmerged path b\n", "edited", 100, mut rows)
+    assert rows[0].label == "conflict" && rows[0].added == 2
+    assert rows[1].kind == .Hunk && rows[2].text == "<<<<<<< HEAD" && rows[4].kind == .Same
+    assert header_path(r#"diff --git "a/we\"ird\033x" "b/we\"ird\033x""#) == "we\"ird\x1bx"
+    assert header_path(r#"diff --git "a/a\tb\\" "b/a\tb\\""#) == "a\tb\\" && header_path("diff --git a/ä b b/ä b") == "ä b"
+}

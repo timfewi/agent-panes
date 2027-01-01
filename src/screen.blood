@@ -42,6 +42,12 @@ priv fn fit(s: str, width: u64, ascii: bool) -> str {
     "$left$dot$right${std.text.repeat(" ", rest)}"
 }
 
+// Cut sentences at the end, where fit would remove words from the middle.
+priv fn clip(s: str, width: u64, ascii: bool) -> str {
+    if width == 0 || std.text.str_width(s) <= width { return s.clone() }
+    "${prefix(s, width - 1)}${if ascii { "~" } else { "…" }}"
+}
+
 priv struct Line {
     value: str = "",
     room: u64,

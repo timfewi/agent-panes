@@ -13,6 +13,8 @@ priv fn preview_worker(cfg: Config, input: std.sync.Channel<Query>, replies: std
         }
         if input.is_closed() { break }
         let data = get_preview(cfg, job)
+        // A newer request has cancelled this read, so its result is incomplete.
+        if input.len() > 0 { continue }
         let _ = replies.try_send(Answer { serial: job.serial, content: move data })
     }
 }
@@ -33,8 +35,9 @@ priv fn scan_worker(cfg: Config, jobs: std.sync.Channel<Scan>, results: std.sync
 
 priv fn clear_preview(mut v: View) {
     v.serial = v.serial + 1
-    v.scroll = 0
+    leave_files(mut v)
     v.preview = Preview { summary: "Reading working tree..." }
+    v.files.clear()
 }
 
 priv fn change_selection(mut v: View, key: str, cwd: str) -> bool {
@@ -43,20 +46,42 @@ priv fn change_selection(mut v: View, key: str, cwd: str) -> bool {
     v.patch = false
     v.paused = false
     v.details = false
+    v.compare = ""
     clear_preview(mut v)
     true
 }
 
-priv fn execute(cfg: Config, a: Agent, action: str) -> bool
+priv fn drop_checkout(mut v: View, path: str) {
+    let rows = Vec.new<Agent>()
+    for a in v.roster.rows { if a.cwd != path { rows.push(a.clone()) } }
+    v.roster.rows = move rows
+    filter_rows(mut v, "")
+}
+
+// Returns an explanation, or nothing if the picker can close.
+priv fn execute(cfg: Config, a: Agent, file: str, action: str) -> str
     needs { std.sys.Process, Cancellation, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
-    if cfg.demo || (a.target.id.is_empty() && cfg.mode != "repos") { return false }
-    if cfg.mode == "repos" { return launch_repo(cfg, a.cwd, action == "lazygit") }
-    focus(cfg, identity(a))
+    if cfg.demo { return "Demo only" }
+    if action == "edit" { return open_editor(cfg, a.place.root, file) }
+    if action == "lazygit" { return launch_repo(cfg, a.place.root, true) }
+    if cfg.mode == "repos" { return launch_repo(cfg, a.cwd, false) }
+    if !a.target.id.is_empty() && focus(cfg, identity(a)) { "" } else { "Target unavailable. Press Ctrl-R to refresh." }
+}
+
+// Kitty answers on the terminal that also delivers key presses, so only the
+// input thread may ask. Returns nothing once the terminal is gone.
+priv fn kitty_roster(cfg: Config, mut poller: std.sys.Poller, mut queued: std.bytes.Bytes) -> Option<Roster>
+    needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+    if !cfg.overlay { return .Some(discover(cfg)) }
+    let .Some(raw) = overlay_read("", mut poller, mut queued)? else { return .None }
+    let local = kitty_rows(raw, cfg) ?? Roster { notice: "Kitty window list unavailable" }
+    .Some(enrich(cfg, move local, false))
 }
 
 priv fn event_loop(settings: Config, move initial: Roster, fd: std.os.Fd, watch: std.sys.SignalWatcher,
                    scans: std.sync.Channel<Scan>, found: std.sync.Channel<Found>, rosters: std.sync.Channel<Roster>,
-                   input: std.sync.Channel<Query>, replies: std.sync.Channel<Answer>)
+                   input: std.sync.Channel<Query>, replies: std.sync.Channel<Answer>,
+                   chores: std.sync.Channel<Chore>, outcomes: std.sync.Channel<Removal>, drafts: std.sync.Channel<Draft>)
     needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Tty, std.sys.Signals,
             std.sys.Stdio, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
     let cfg = settings.clone()
@@ -76,6 +101,7 @@ priv fn event_loop(settings: Config, move initial: Roster, fd: std.os.Fd, watch:
     let queued = std.bytes.Bytes.new()
     let repos = cfg.mode == "repos" && !cfg.demo
     let generation = 0u64
+    let tickets = 0u64
     let scanning = false
     let refreshing = false
     let refresh = if repos { 0u64 } else { ms() + 1000 }
@@ -121,12 +147,10 @@ priv fn event_loop(settings: Config, move initial: Roster, fd: std.os.Fd, watch:
         }
         if now >= refresh && !refreshing {
             if !cfg.demo {
-                if cfg.overlay {
-                    let .Some(raw) = overlay_read("", mut poller, mut queued)? else { return }
-                    let local = kitty_rows(raw, cfg) ?? Roster { notice: "Kitty window list unavailable" }
-                    let _ = rosters.try_send(enrich(cfg, move local, false))
-                } else if cfg.backend == "kitty" { let _ = rosters.try_send(discover(cfg)) }
-                else { let _ = scans.try_send(Scan { generation, here: "" }) }
+                if cfg.backend == "kitty" {
+                    let .Some(windows) = kitty_roster(cfg, mut poller, mut queued)? else { return }
+                    let _ = rosters.try_send(move windows)
+                } else { let _ = scans.try_send(Scan { generation, here: "" }) }
                 refreshing = true
             }
             refresh = now + 1000
@@ -149,10 +173,33 @@ priv fn event_loop(settings: Config, move initial: Roster, fd: std.os.Fd, watch:
         loop {
             let .Ok(reply) = replies.try_recv() else { break }
             if reply.serial == v.serial {
-                if !v.paused { v.preview = reply.content.clone() }
+                if !v.paused { update_preview(mut v, reply.content); update_draft(mut v) }
                 pending = false
                 dirty = true
             }
+        }
+        loop {
+            let .Ok(outcome) = outcomes.try_recv() else { break }
+            // Ignore a check whose dialog was closed or replaced in the meantime.
+            if outcome.ticket != v.removal.ticket { continue }
+            dirty = true
+            if outcome.phase != "done" { v.removal = outcome.clone(); continue }
+            v.removal = Removal {}
+            v.message = outcome.message.clone()
+            if outcome.close && cfg.backend == "kitty" { v.message.push(close_panes(cfg, outcome.panes)) }
+            if repos { drop_checkout(mut v, outcome.path) } else { refresh = 0 }
+            clear_preview(mut v)
+            preview_at = 0
+            pending = false
+        }
+        loop {
+            let .Ok(made) = drafts.try_recv() else { break }
+            dirty = true
+            if made.phase != "done" { v.draft = made.clone(); continue }
+            if start_agent(cfg, made.path, made.agents[made.agent]) { return }
+            v.draft = Draft {}
+            v.message = "Created ${short_path(made.path, cfg.home)}, but could not open a window"
+            refresh = 0
         }
         if !v.indices.is_empty() && !v.hidden && !v.paused && now >= preview_at {
             let job = request(v, cfg)
@@ -175,7 +222,7 @@ priv fn event_loop(settings: Config, move initial: Roster, fd: std.os.Fd, watch:
             dirty = false
         }
         let waiting = !buffer.pending.is_empty()
-        let delay = if waiting { 24u64 } else if pending || scanning || refreshing { 12u64 } else { 100u64 }
+        let delay = if waiting { 24u64 } else if pending { 4u64 } else if scanning || refreshing || !v.removal.phase.is_empty() || v.draft.phase == "creating" { 12u64 } else { 100u64 }
         let flush = false
         if queued.len() == 0 {
             let n = std.sys.Poll.wait(mut poller, mut events, .Some(delay * 1000000))?
@@ -190,23 +237,49 @@ priv fn event_loop(settings: Config, move initial: Roster, fd: std.os.Fd, watch:
         queued.clear()
         for key in actions {
             let old = current(v)
-            let patch = v.patch
             let hidden = v.hidden
-            let paused = v.paused
+            let before = reading(v)
             let action = keypress(mut v, key, cfg.mode)
             if action == "quit" { return }
-            if action == "refresh" { refresh = 0; preview_at = 0 }
-            if action == "jump" || action == "lazygit" {
-                if execute(cfg, current(v), action) { return }
-                v.message = if cfg.demo { "Demo only" } else { "Target unavailable. Press Ctrl-R to refresh." }
+            if action == "refresh" { v.serial = v.serial + 1; refresh = 0; preview_at = 0 }
+            if matches(["jump", "lazygit", "edit"], action) {
+                v.message = execute(cfg, current(v), open_file(v).path, action)
+                if v.message.is_empty() { return }
+            }
+            if action == "new" {
+                if old.place.root.is_empty() { v.message = "Select a row with a Git repository first" }
+                else { v.draft = new_draft(cfg, old, v.preview) }
+            }
+            if action == "create" {
+                if cfg.demo { v.draft = Draft {}; v.message = "Demo only" }
+                else { let _ = chores.try_send(Chore { path: "", draft: v.draft.clone() }) }
+            }
+            if matches(["delete", "remove"], action) {
+                let path = if action == "remove" { v.removal.path.clone() } else { old.place.root.clone() }
+                if action == "delete" && old.place.tree.is_empty() { v.message = "Only linked worktrees can be deleted" }
+                else if cfg.demo {
+                    v.removal = if action == "delete" { demo_removal(Chore { path }) } else { Removal {} }
+                    if action == "remove" { v.message = "Demo only" }
+                } else {
+                    let agents = agents_in(v.roster, path)
+                    if cfg.backend == "kitty" && !repos {
+                        let .Some(windows) = kitty_roster(cfg, mut poller, mut queued)? else { return }
+                        agents = agents_now(windows, path, agents)
+                    }
+                    if action == "delete" { v.removal = Removal { phase: "checking", path: path.clone(), name: old.place.tree.clone() } }
+                    tickets = tickets + 1
+                    v.removal.ticket = tickets
+                    let _ = chores.try_send(Chore { path, agents, ticket: tickets, confirmed: v.removal.clone() })
+                }
             }
             if change_selection(mut v, identity(old), old.cwd) { preview_at = 0; pending = false }
-            else if patch != v.patch || hidden != v.hidden {
+            else if hidden != v.hidden {
                 clear_preview(mut v)
                 preview_at = 0
                 pending = false
             }
-            if paused && !v.paused { preview_at = 0 }
+            // Answers to the previous question can already be queued.
+            if before != reading(v) { v.serial = v.serial + 1; preview_at = 0 }
             dirty = true
         }
     }
@@ -233,14 +306,24 @@ priv fn run_ui(cfg: Config, move roster: Roster)
     defer std.sync.Channel.release(move rosters)
     defer std.sync.Channel.release(move scans)
     defer std.sync.Channel.release(move found)
+    let chores = std.sync.Channel.unbounded<Chore>()
+    let outcomes = std.sync.Channel.unbounded<Removal>()
+    let drafts = std.sync.Channel.unbounded<Draft>()
+    defer std.sync.Channel.release(move drafts)
+    defer std.sync.Channel.release(move chores)
+    defer std.sync.Channel.release(move outcomes)
     scope {
         let scanner = fork { provide { ScanQueue(scans) } { scan_worker(cfg, scans, found, rosters) } }
         let worker = fork { provide { PreviewQueue(input) } { preview_worker(cfg, input, replies) } }
-        let result = try event_loop(cfg, move roster, fd, watch, scans, found, rosters, input, replies)
+        // Creating and deleting are never cancelled halfway. Closing the picker waits for it.
+        let keeper = fork { chore_worker(cfg, chores, outcomes, drafts) }
+        let result = try event_loop(cfg, move roster, fd, watch, scans, found, rosters, input, replies, chores, outcomes, drafts)
         std.sync.Channel.close(scans)
         std.sync.Channel.close(input)
+        std.sync.Channel.close(chores)
         std.tasks.Task.join_ok(move scanner)
         std.tasks.Task.join_ok(move worker)
+        std.tasks.Task.join_ok(move keeper)
         result?
     }
 }

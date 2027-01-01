@@ -4,6 +4,13 @@ priv fn is_agent(a: Agent, cfg: Config) -> bool {
     cfg.names.contains(std.text.lower(a.name))
 }
 
+// Codex animates Braille characters in its title while it works. The star in
+// Claude titles also appears when it is idle, so it says nothing.
+priv fn busy_title(title: str) -> bool {
+    // U+2800 to U+28FF in UTF-8, followed by a space.
+    title.len() > 4 && title.byte(0) == 0xe2 && title.byte(1) >= 0xa0 && title.byte(1) <= 0xa3 && title.byte(3) == 32
+}
+
 // The legacy pane browser and status bar explicitly opt in to reading
 // the visible screen. The agent workspace uses process metadata only.
 priv fn classify(mut a: Agent, body: str, mark: bool) needs { std.sys.Process, Cancellation, std.sys.Clock } {
@@ -13,13 +20,15 @@ priv fn classify(mut a: Agent, body: str, mark: bool) needs { std.sys.Process, C
         if i + 16 >= lines.len() { tail.push(std.text.lower(lines[i].trim())) }
     }
     if std.text.lower(a.title).contains("action required") || tail.contains("shift+← to answer")
-        || tail.contains("1. yes, proceed") || tail.contains("1. yes, allow")
+        || tail.contains("❯ 1. yes") || tail.contains("› 1. yes") || tail.contains("1. yes, proceed") || tail.contains("1. yes, allow")
         || tail.contains("permission required") || tail.contains("enter to confirm")
         || (tail.contains("esc to cancel") && tail.contains("enter")) {
         a.state = "INPUT"
         return
     }
-    if tail.contains("esc to interrupt") || tail.contains("esc to stop") || tail.contains("ctrl+c to interrupt") {
+    // Session files are better evidence than old lines on the screen.
+    if a.state == "RUNNING" { return }
+    if busy_title(a.title) || tail.contains("esc to interrupt") || tail.contains("esc to stop") || tail.contains("ctrl+c to interrupt") {
         a.state = "RUNNING"
         return
     }
@@ -159,4 +168,9 @@ priv fn next_key(roster: Roster) -> str {
         if !a.target.id.is_empty() { return identity(a) }
     }
     ""
+}
+
+test "only an animated title counts as work" {
+    assert busy_title("⠧ Checking the parser") && !busy_title("✳ Checking the parser")
+    assert !busy_title("") && !busy_title("⠧") && !busy_title("shell")
 }

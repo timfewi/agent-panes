@@ -1,0 +1,99 @@
+namespace panes
+
+// A dialog keeps its vital rows on every terminal size where they fit. Others
+// are dropped when the frame is too short.
+priv struct DialogRow {
+    text: str = "",
+    color: str = "",
+    vital: bool = false,
+}
+
+priv fn dialog_edge(cfg: Config, top: bool, border: str, size: u64) -> str {
+    let l = line(cfg)
+    ink(mut l, std.text.repeat(" ", (l.room - size) / 2), "")
+    let left = if top { icon(cfg, "╭", "+") } else { icon(cfg, "╰", "+") }
+    let right = if top { icon(cfg, "╮", "+") } else { icon(cfg, "╯", "+") }
+    ink(mut l, "$left${std.text.repeat(icon(cfg, "─", "-"), size - 2)}$right", border)
+    l.value
+}
+
+// Break text at spaces. Words that are wider than a row continue on the next.
+priv fn fold(text: str, width: u64) -> Vec<str> {
+    let rows = Vec.new<str>()
+    let rest = text.clone()
+    loop {
+        if std.text.str_width(rest) <= width { break }
+        let head = prefix(rest, width)
+        if head.is_empty() { break }
+        let cut = if rest[head.len()..].starts_with(" ") { head.len() } else { head.rfind(" ") ?? head.len() }
+        if head[0..cut].trim().is_empty() { cut = head.len() }
+        rows.push(head[0..cut].clone())
+        rest = rest[cut..].trim_start().clone()
+    }
+    if rows.is_empty() || !rest.is_empty() { rows.push(rest) }
+    rows
+}
+
+// Vital rows continue on the next row instead of losing their end.
+priv fn fold_rows(cfg: Config, rows: Vec<DialogRow>) -> Vec<DialogRow> {
+    let room = line(cfg).room
+    let width = if small_dialog(cfg) { room } else { std.num.min(room, 84) - 6 }
+    let all = Vec.new<DialogRow>()
+    for row in rows {
+        if !row.vital { all.push(row.clone()); continue }
+        for text in fold(row.text, width) { all.push(DialogRow { text: text.clone(), color: row.color.clone(), vital: true }) }
+    }
+    all
+}
+
+priv fn small_dialog(cfg: Config) -> bool { cfg.height < 16 || line(cfg).room < 40 }
+
+priv fn vital_rows(rows: Vec<DialogRow>) -> u64 {
+    let n = 0u64
+    for row in rows { if row.vital { n = n + 1 } }
+    n
+}
+
+priv fn dialog_fits(cfg: Config, rows: Vec<DialogRow>, height: u64) -> bool {
+    vital_rows(rows) + if small_dialog(cfg) { 0 } else { 2 } <= height
+}
+
+// Replace whole rows in the middle of the frame.
+priv fn draw_dialog(cfg: Config, rows: Vec<DialogRow>, border: str, mut out: Vec<str>) {
+    let room = line(cfg).room
+    let small = small_dialog(cfg)
+    let taken = vital_rows(rows) + if small { 0 } else { 4 }
+    let spare = if out.len() < taken { 0 } else { out.len() - taken }
+    let box = Vec.new<str>()
+    let size = std.num.min(room, 84)
+    let edge = icon(cfg, "│", "|")
+    if !small { box.push(dialog_edge(cfg, true, border, size)) }
+    for row in rows {
+        if !row.vital {
+            if spare == 0 { continue }
+            spare = spare - 1
+        }
+        let l = line(cfg)
+        if small { ink(mut l, clip(row.text, room, cfg.ascii), row.color) }
+        else {
+            ink(mut l, std.text.repeat(" ", (l.room - size) / 2), "")
+            ink(mut l, "$edge  ", border)
+            col(mut l, clip(row.text, size - 6, cfg.ascii), size - 6, row.color)
+            ink(mut l, "  $edge", border)
+        }
+        box.push(l.value)
+    }
+    if !small { box.push(dialog_edge(cfg, false, border, size)) }
+    let top = if out.len() > box.len() { (out.len() - box.len()) / 2 } else { 0 }
+    for i in 0..std.num.min(box.len(), out.len()) { out[top + i] = box[i].clone() }
+}
+
+test "vital rows keep all of their text on narrow terminals" {
+    let text = "! 2 uncommitted changes will be lost: src/a-very-long-file-name.rs, 界界界"
+    for width in [2u64, 10, 11, 24, 80] {
+        let rows = fold(text, width)
+        for row in rows { assert std.text.str_width(row) <= width }
+        assert std.text.join(rows, "").replace(" ", "") == text.replace(" ", "")
+    }
+    assert fold("", 10) == [""] && fold("one two", 3) == ["one", "two"]
+}

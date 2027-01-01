@@ -175,7 +175,7 @@ branch. Press `b` to switch between this view and uncommitted changes.
 
 The main branch is the default branch of `origin`, otherwise `main` or
 `master`. The picker compares with the local or the remote branch, whichever is
-closer. It never fetches, so run `git fetch` to see the latest remote state.
+closer. Previews never fetch, so run `git fetch` to see the latest remote state.
 
 ## Create a worktree
 
@@ -187,7 +187,7 @@ The worktree is created in `.worktrees/<repository>/<branch>` below the code
 root. Slashes in the branch name become dashes. The agent then starts in a new
 window or tab and the picker closes. On tmux it is typed into your normal
 shell, so your aliases and environment apply. Git uses your own configuration
-here and runs your hooks.
+here and runs your hooks. In a partial clone it also downloads missing files.
 
 ## Delete a worktree
 

@@ -240,7 +240,7 @@ priv fn get_preview(cfg: Config, q: Query) -> Preview needs { std.sys.Process, C
 
 priv fn request(v: View, cfg: Config) -> Query {
     let a = current(v)
-    let file = open_file(v).path
+    let file = file_id(open_file(v))
     Query { path: a.cwd.clone(), reveal: !file.is_empty() && v.reveal == file, file, serial: v.serial, compare: v.compare.clone(),
             screen: cfg.mode == "open", target: a.target.clone() }
 }

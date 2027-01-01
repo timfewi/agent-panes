@@ -7,6 +7,9 @@ priv struct Change {
     stats: str = "—",
 }
 
+// A path can be deleted in the index and still exist as a new file.
+priv fn file_id(c: Change) -> str { if c.code == "??" { "?\x00${c.path}" } else { c.path.clone() } }
+
 priv struct Preview {
     summary: str = "",
     counts: str = "",
@@ -191,17 +194,17 @@ priv fn new_file(path: str) -> Vec<DiffRow> needs { std.sys.Fs } fails { std.sys
 
 priv fn open_change(mut p: Preview, g: Git, q: Query) needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs } {
     for f in p.files {
-        if f.path != q.file { continue }
+        if file_id(f) != q.file { continue }
         if f.code != "??" {
             if !p.cut { return }
             let single = Preview { files: p.files.clone() }
-            if p.range.is_empty() { add_patches(mut single, g, q.file) }
-            else { add_patch(mut single, g, "committed", [p.range.clone()], q.file) }
+            if p.range.is_empty() { add_patches(mut single, g, f.path) }
+            else { add_patch(mut single, g, "committed", [p.range.clone()], f.path) }
             p.contents = single.diff.clone()
         } else if q.reveal {
-            p.contents = if exact(q.file) { new_file(child(g.root, q.file)) ?? [DiffRow { kind: .Note, text: "Cannot read this file" }] }
+            p.contents = if exact(f.path) { new_file(child(g.root, f.path)) ?? [DiffRow { kind: .Note, text: "Cannot read this file" }] }
                          else { [DiffRow { kind: .Note, text: "The file name is not valid UTF-8" }] }
-            if p.contents[0].kind == .File { p.contents[0].text = q.file.clone() }
+            if p.contents[0].kind == .File { p.contents[0].text = f.path.clone() }
         } else { return }
         p.opened = q.file.clone()
         return

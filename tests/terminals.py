@@ -408,6 +408,13 @@ def commit(env, cwd, message, *paths):
         "commit", "-q", "--allow-empty", "-m", message, cwd=cwd)
 
 
+def read(path):
+    try:
+        return path.read_text()
+    except OSError:
+        return ""
+
+
 def wait_for(check, message):
     for _ in range(100):
         value = check()
@@ -442,6 +449,19 @@ def test_branch(env, repo):
         t.send(b"\t\r")
         screen = plain(t.until(b"finished work"))
         assert b"unsaved line" not in screen, screen
+        t.send(b"q")
+        t.finish()
+    # The index drops the file and the working tree keeps it, so Git lists it twice.
+    run(env, "git", "rm", "-q", "--cached", name, cwd=path)
+    (path / name).write_text("only on disk\n")
+    with terminal(env, BIN, "repos", "--all", "--ascii", "--root", path) as t:
+        t.until("größe result.txt".encode())
+        t.send(b"\t")
+        t.until(b"FILES 1/2")
+        t.send(b"j")
+        t.until(b"Press Enter to show its contents")
+        t.send(b"\r")
+        t.until(b"only on disk")
         t.send(b"q")
         t.finish()
     run(env, "git", "worktree", "remove", "--force", path, cwd=repo)
@@ -536,6 +556,20 @@ def test_nested(env, repo):
     run(env, "git", "init", "-q", "--bare", bare / "hidden/store")
     commit_id = run(env, "git", "rev-parse", "HEAD", cwd=repo).strip()
     run(env, "git", "update-index", "--add", "--cacheinfo", f"160000,{commit_id},library", cwd=module)
+    skipped = os.fsencode(add("skipped"))
+    with open(skipped + b"/caf\xe9", "w") as file:
+        file.write("before")
+    commit(env, skipped, "Add a name that is not UTF-8", ".")
+    run(env, "git", "update-index", "--assume-unchanged", b"caf\xe9", cwd=skipped)
+    with open(skipped + b"/caf\xe9", "w") as file:
+        file.write("edited")
+    with terminal(env, BIN, "repos", "--all", "--ascii") as t:
+        t.until(b"skipped")
+        delete_row(t, repo.parent / "skipped")
+        t.until(b"told to skip will be lost")
+        t.send(b"nq")
+        t.finish()
+
     for path, reason in (
         (clone, b"another repository: hidden/deep/project"),
         (bare, b"another repository: hidden/store"),
@@ -585,11 +619,11 @@ def test_races(env, home, mux):
         git("worktree", "add", "-qb", f"feat/{name}", path, "main~2")
         return path
 
-    def delete(env, path, options, *mode):
+    def delete(env, path, options, *mode, key=b"y Delete"):
         t = Terminal(env, BIN, *mode, "--ascii")
         t.until(path.name.encode())
         delete_row(t, path)
-        t.until(b"y Delete")
+        t.until(key)
         for key in options:
             t.send(key)
             t.until(b"[x] " + key)
@@ -616,6 +650,31 @@ def test_races(env, home, mux):
         t.send(b"nq")
         t.finish()
     assert path.exists() and git("branch", "--list", "feat/base")
+
+    path = add("notes")
+    (path / "drafts").mkdir()
+    (path / "drafts/one.md").write_text("one")
+    for name in ("two.md", "one.md"):
+        with delete(env, path, [], *repos, key=b"D Delete anyway") as t:
+            (path / "drafts" / name).write_text("more")
+            t.send(b"D")
+            t.until(b"Something changed")
+            t.send(b"nq")
+            t.finish()
+    assert (path / "drafts/two.md").exists()
+
+    # A replacement makes an unrelated commit look like a parent of main.
+    path = add("graft")
+    commit(env, path, "Not merged")
+    git("replace", "--graft", "main", "main~1", "feat/graft")
+    assert "feat/graft" in git("branch", "--merged", "main")
+    with terminal(env, BIN, *repos, "--ascii") as t:
+        t.until(b"graft")
+        delete_row(t, path)
+        assert b"Delete branch" not in plain(t.until(b"y Delete"))
+        t.send(b"nq")
+        t.finish()
+    git("replace", "-d", git("rev-parse", "main"))
 
     path = add("shared")
     git("worktree", "add", "-q", "--force", repo.parent / "second", "feat/shared")
@@ -696,6 +755,18 @@ def test_races(env, home, mux):
     state = lambda status: session.write_text(json.dumps(dict(
         pid=agent["foreground_pid"], status=status, statusUpdatedAt=int(time.time() * 1000))))
     state("idle")
+    # A helper with the same name belongs to the agent, another agent does not.
+    for helper, key in (("claude", b"y Delete"), ("codex", b"codex is open here and may still be working")):
+        mux("send-keys", "-t", pane, f"{helper} -c 'sleep 60; :' &", "Enter")
+        parent = f"PPid:\t{agent['foreground_pid']}\n"
+        children = lambda: [p.parent.name for p in Path("/proc").glob("[0-9]*/status")
+                            if (text := read(p)).startswith(f"Name:\t{helper}\n") and parent in text]
+        child, = wait_for(children, helper)
+        with delete(env, path, [], key=key) as t:
+            t.send(b"nq")
+            t.finish()
+        os.kill(int(child), signal.SIGKILL)
+    wait_for(lambda: not children(), "The helper is still running")
     with delete(env, path, []) as t:
         state("busy")
         t.send(b"y")

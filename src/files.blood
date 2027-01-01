@@ -7,13 +7,13 @@ priv fn open_file(v: View) -> Change {
     v.preview.files[v.files[v.file_cursor]].clone()
 }
 
-priv fn filter_files(mut v: View, path: str) {
+priv fn filter_files(mut v: View, id: str) {
     v.files.clear()
     let needle = std.text.lower(v.file_search)
     for i in 0..v.preview.files.len() {
         let name = v.preview.files[i].path
         if !needle.is_empty() && !std.text.lower(clean(name)).contains(needle) { continue }
-        if !path.is_empty() && name == path { v.file_cursor = v.files.len() }
+        if !id.is_empty() && file_id(v.preview.files[i]) == id { v.file_cursor = v.files.len() }
         v.files.push(i)
     }
     if v.files.is_empty() { v.file_cursor = 0 }
@@ -24,14 +24,14 @@ priv fn filter_files(mut v: View, path: str) {
 priv fn update_preview(mut v: View, content: Preview) {
     // Keep the open file when a refresh fails, for example during a slow build.
     if v.focus != "list" && !content.valid { v.message = content.summary.clone(); return }
-    let path = open_file(v).path
+    let id = file_id(open_file(v))
     v.preview = content.clone()
-    filter_files(mut v, path)
+    filter_files(mut v, id)
     if v.focus == "list" { return }
     if v.preview.files.is_empty() {
         leave_files(mut v)
         v.message = "No changed files left"
-    } else if open_file(v).path != path {
+    } else if file_id(open_file(v)) != id {
         v.focus = "files"
         v.scroll = 0
         v.reveal = ""
@@ -40,7 +40,7 @@ priv fn update_preview(mut v: View, content: Preview) {
 
 // Everything besides the checkout that decides what a Git read returns.
 priv fn reading(v: View) -> str {
-    let file = if v.preview.cut { open_file(v).path } else { "" }
+    let file = if v.preview.cut { file_id(open_file(v)) } else { "" }
     std.text.join([v.compare.clone(), v.reveal.clone(), file, if v.paused { "paused" } else { "" }], "\x00")
 }
 
@@ -84,7 +84,7 @@ priv fn file_key(mut v: View, key: str) {
             if reading { v.focus = "files" }
             else if key == "\x1b" && !v.file_search.is_empty() {
                 v.file_search = ""
-                filter_files(mut v, open_file(v).path)
+                filter_files(mut v, file_id(open_file(v)))
             } else { leave_files(mut v) }
         },
         "\t" => { if reading { leave_files(mut v) } else if !v.files.is_empty() { v.focus = "diff" } },
@@ -92,7 +92,7 @@ priv fn file_key(mut v: View, key: str) {
             if v.files.is_empty() { return }
             v.focus = "diff"
             // Opening a new file is the only way to put its contents on screen.
-            if key != "\x1b[C" && open_file(v).code == "??" { v.reveal = open_file(v).path }
+            if key != "\x1b[C" && open_file(v).code == "??" { v.reveal = file_id(open_file(v)) }
         },
         "/" | "i" => { v.focus = "files"; v.typing = true },
         "j" | "\x1b[B" | "\x0e" => { if reading { scroll_by(mut v, false, 1) } else { step_file(mut v, false) } },
@@ -117,16 +117,16 @@ priv fn file_key(mut v: View, key: str) {
 }
 
 priv fn file_typing(mut v: View, key: str) {
-    let path = open_file(v).path
+    let id = file_id(open_file(v))
     match key {
-        "\x1b" => { v.file_search = ""; v.typing = false; filter_files(mut v, path) },
+        "\x1b" => { v.file_search = ""; v.typing = false; filter_files(mut v, id) },
         "\r" | "\n" | "\t" => { v.typing = false },
         "\x1b[A" => { step_file(mut v, true) },
         "\x1b[B" => { step_file(mut v, false) },
         _ => {
             v.file_search = edit(v.file_search, key)
-            filter_files(mut v, path)
-            if open_file(v).path != path { v.scroll = 0; v.reveal = "" }
+            filter_files(mut v, id)
+            if file_id(open_file(v)) != id { v.scroll = 0; v.reveal = "" }
         },
     }
 }
@@ -136,9 +136,10 @@ priv fn shown_diff(v: View) -> Vec<DiffRow> {
     let file = open_file(v)
     if v.focus == "list" { return v.preview.diff.clone() }
     if file.path.is_empty() { return [] }
-    if v.preview.opened == file.path && (file.code != "??" || v.reveal == file.path) { return v.preview.contents.clone() }
+    let id = file_id(file)
+    if v.preview.opened == id && (file.code != "??" || v.reveal == id) { return v.preview.contents.clone() }
     if file.code == "??" {
-        let text = if v.reveal == file.path { "Reading file..." } else { "New file. Press Enter to show its contents." }
+        let text = if v.reveal == id { "Reading file..." } else { "New file. Press Enter to show its contents." }
         return [DiffRow { kind: .Note, text }]
     }
     let rows = Vec.new<DiffRow>()
@@ -204,7 +205,7 @@ test "new files are shown only after Enter" {
     for key in ["\t", "G", "\x1b[C"] { let _ = keypress(mut v, key, "workspace") }
     assert v.focus == "diff" && v.reveal.is_empty() && shown_diff(v)[0].text.contains("Press Enter")
     let _ = keypress(mut v, "\r", "workspace")
-    assert v.reveal == open_file(v).path
+    assert v.reveal == file_id(open_file(v))
     let before = reading(v)
     let _ = keypress(mut v, "]", "workspace")
     assert reading(v) == before

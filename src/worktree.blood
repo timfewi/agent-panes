@@ -56,6 +56,14 @@ priv fn ancestry(pid: u64) -> Vec<u64> needs { std.sys.Fs } {
     chain
 }
 
+priv fn program_name(pid: u64) -> str needs { std.sys.Fs } { clean((std.sys.Fs.read_text("/proc/$pid/comm") ?? "").trim()) }
+
+// Size and change time reveal that a file was written after the dialog listed it.
+priv fn stamp(path: str) -> str needs { std.sys.Fs } {
+    let .Ok(info) = try std.sys.Fs.lstat(path) else { return "" }
+    "${info.len}/${info.changed.ns}"
+}
+
 // Look at working directories instead of terminal panes. This also finds
 // servers and agents started from another terminal.
 priv fn occupants(cfg: Config, path: str, agents: Vec<Agent>, mut r: Removal) needs { std.sys.Fs } {
@@ -76,10 +84,14 @@ priv fn occupants(cfg: Config, path: str, agents: Vec<Agent>, mut r: Removal) ne
         if !below(cwd, path) || own.contains(pid) { continue }
         let related = false
         for id in ancestry(pid) { if known.contains(id) { related = true } }
-        if related { continue }
-        let name = clean((std.sys.Fs.read_text("/proc/$pid/comm") ?? "").trim())
+        let name = program_name(pid)
         if name.is_empty() || name == "agent-panes" { continue }
-        if cfg.names.contains(std.text.lower(name)) {
+        let agent = cfg.names.contains(std.text.lower(name))
+        // An agent can run another one in the background. Only a direct child
+        // with the same name belongs to its launcher.
+        let caller = parent_process(pid)
+        if related && (!agent || known.contains(pid) || (known.contains(caller) && program_name(caller) == name)) { continue }
+        if agent {
             known.push(pid)
             r.risks.push("$name is open here and may still be working")
         } else if !others.contains(name) { others.push(name) }
@@ -204,9 +216,9 @@ priv fn inspect(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Can
     }
     let g = Git { root: path.clone(), env: cfg.git_env.clone(), deadline: ms() + 5000 }
     if !prepare(mut g) { return blocked(path, "Cannot verify Git checkout") }
-    let index = g.clone()
-    index.limit = 67108864
-    let entries = git(index, ["ls-files", "-v", "--stage", "-z"])
+    let whole = g.clone()
+    whole.limit = 67108864
+    let entries = git(whole, ["ls-files", "-v", "--stage", "-z"])
     if entries.limited || entries.code != 0 { return blocked(path, "Cannot read the Git index") }
     let modules = false
     let unchecked = Vec.new<str>()
@@ -215,7 +227,8 @@ priv fn inspect(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Can
         // Like Git without --force, also refuse submodules that were never checked out.
         if entry.before.contains(" 160000 ") { modules = true }
         // A status skips files marked assume-unchanged or skip-worktree.
-        if !entry.before.starts_with("H ") && !entry.before.starts_with("M ") && (std.sys.Fs.exists(child(path, entry.after)) ?? true) {
+        if !entry.before.starts_with("H ") && !entry.before.starts_with("M ")
+            && (!exact(entry.after) || (std.sys.Fs.exists(child(path, entry.after)) ?? true)) {
             unchecked.push(entry.after.clone())
         }
     }
@@ -232,8 +245,8 @@ priv fn inspect(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Can
     }
     let reason = nested(path)
     if !reason.is_empty() { return blocked(path, reason) }
-    let status = git(g, ["status", "--porcelain=v1", "--no-renames", "--ignore-submodules=dirty",
-                         "--untracked-files=normal", "--ignored=traditional", "-z"])
+    let status = git(whole, ["status", "--porcelain=v1", "--no-renames", "--ignore-submodules=dirty",
+                         "--untracked-files=all", "--ignored=traditional", "-z"])
     if status.limited || status.code != 0 { return blocked(path, "Cannot read Git status") }
     let r = Removal { phase: "ready", path: path.clone(), name: p.tree.clone(), branch: p.branch.clone() }
     let changed = Vec.new<str>()
@@ -242,10 +255,15 @@ priv fn inspect(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Can
     for row in status.text.split("\x00") {
         if row.len() < 4 || !row.is_char_boundary(3) { continue }
         if row.starts_with("!! ") { ignored.push(row[3..].clone()) }
-        else { changed.push(row[3..].clone()); records.push(row.clone()) }
+        else {
+            let name = row[3..].clone()
+            records.push("$row ${stamp(child(path, name))}")
+            changed.push(name)
+        }
     }
     r.dirty = !changed.is_empty()
     if r.dirty { r.risks.push("${plural(changed.len(), "uncommitted change", "uncommitted changes")} will be lost: ${summarize(changed, 3)}") }
+    for name in unchecked { records.push("$name ${stamp(child(path, name))}") }
     if !unchecked.is_empty() { r.risks.push("Changes in files that Git was told to skip will be lost: ${summarize(unchecked, 3)}") }
     if p.branch.starts_with("detached ") {
         // Other references can belong to this worktree and disappear with it.

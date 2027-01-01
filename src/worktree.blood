@@ -113,9 +113,11 @@ priv fn panes_in(cfg: Config, path: str, agents: Vec<Agent>, mut r: Removal)
 }
 
 // tmux checks and closes in one step. Other panes of the session can have
-// closed since the dialog was confirmed.
+// closed since the dialog was confirmed. The last pane of a window linked into
+// several sessions stays, because it could be the only window of one of them.
 priv fn close_pane(t: Target) -> bool needs { std.sys.Process, Cancellation, std.sys.Clock } {
-    let spare = "#{&&:#{==:#{pane_pid},${t.pid}},#{||:#{!=:#{window_panes},1},#{!=:#{session_windows},1}}}"
+    let other = "#{&&:#{!=:#{session_windows},1},#{==:#{window_linked_sessions},1}}"
+    let spare = "#{&&:#{==:#{pane_pid},${t.pid}},#{||:#{!=:#{window_panes},1},$other}}"
     let result = run("tmux", ["if-shell", "-F", "-t", t.id.clone(), spare, "kill-pane -t ${t.id}", "display-message -p kept"], 1200, 4096)
     result.code == 0 && result.text.is_empty()
 }
@@ -152,7 +154,7 @@ priv fn drop_branch(g: Git, r: Removal) -> str needs { std.sys.Process, Cancella
     if in_use(g.root, r.branch) { return " Branch ${r.branch} is in use and was kept." }
     let change = g.clone()
     change.input = "verify ${r.base.refname} ${r.base.tip}\ndelete refs/heads/${r.branch} ${r.tip}\n"
-    if git(change, ["update-ref", "--stdin"]).code != 0 { return " Branch ${r.branch} was kept because it or ${r.merged} has changed." }
+    if git(change, ["update-ref", "--no-deref", "--stdin"]).code != 0 { return " Branch ${r.branch} was kept because it or ${r.merged} has changed." }
     // A new branch with the same name would inherit the old settings.
     let _ = git(g, ["config", "--remove-section", "branch.${r.branch}"])
     " Branch ${r.branch} deleted, was ${prefix(r.tip, 8)}."
@@ -167,7 +169,7 @@ priv fn nested(path: str) -> str needs { std.sys.Process, Cancellation, std.sys.
         let dir = parent(name)
         if dir == path || !below(dir, path) { continue }
         // Without a .git entry, only the layout identifies a bare repository.
-        let bare = (std.sys.Fs.exists(child(dir, "objects")) ?? true) && (std.sys.Fs.exists(child(dir, "refs")) ?? true)
+        let bare = !exact(dir) || (std.sys.Fs.exists(child(dir, "objects")) ?? true) && (std.sys.Fs.exists(child(dir, "refs")) ?? true)
         if leaf(name) == ".git" || (leaf(name) == "HEAD" && bare) { return "Contains another repository: ${clean(dir[path.len() + 1..])}" }
     }
     if found.limited || found.code != 0 { "Cannot search all directories for other repositories" } else { "" }
@@ -202,12 +204,22 @@ priv fn inspect(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Can
     }
     let g = Git { root: path.clone(), env: cfg.git_env.clone(), deadline: ms() + 5000 }
     if !prepare(mut g) { return blocked(path, "Cannot verify Git checkout") }
-    // Like Git without --force, also refuse submodules that were never checked out.
     let index = g.clone()
-    index.limit = 33554432
-    let modes = git(index, ["ls-files", "--format=%(objectmode)"])
-    if modes.limited || modes.code != 0 { return blocked(path, "Cannot read the Git index") }
-    if modes.text.contains("160000") || (std.sys.Fs.exists(child(linked_git(path), "modules")) ?? true) {
+    index.limit = 67108864
+    let entries = git(index, ["ls-files", "-v", "--stage", "-z"])
+    if entries.limited || entries.code != 0 { return blocked(path, "Cannot read the Git index") }
+    let modules = false
+    let unchecked = Vec.new<str>()
+    for row in entries.text.split("\x00") {
+        let .Ok(entry) = try std.text.split_once(row, "\t") else { continue }
+        // Like Git without --force, also refuse submodules that were never checked out.
+        if entry.before.contains(" 160000 ") { modules = true }
+        // A status skips files marked assume-unchanged or skip-worktree.
+        if !entry.before.starts_with("H ") && !entry.before.starts_with("M ") && (std.sys.Fs.exists(child(path, entry.after)) ?? true) {
+            unchecked.push(entry.after.clone())
+        }
+    }
+    if modules || (std.sys.Fs.exists(child(linked_git(path), "modules")) ?? true) {
         return blocked(path, "Contains submodules. Delete it with git worktree remove --force.")
     }
     let list = git(g, ["worktree", "list", "--porcelain", "-z"])
@@ -234,8 +246,10 @@ priv fn inspect(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Can
     }
     r.dirty = !changed.is_empty()
     if r.dirty { r.risks.push("${plural(changed.len(), "uncommitted change", "uncommitted changes")} will be lost: ${summarize(changed, 3)}") }
+    if !unchecked.is_empty() { r.risks.push("Changes in files that Git was told to skip will be lost: ${summarize(unchecked, 3)}") }
     if p.branch.starts_with("detached ") {
-        let refs = git(g, ["for-each-ref", "--contains", "HEAD", "--count=1", "--format=%(refname)"])
+        // Other references can belong to this worktree and disappear with it.
+        let refs = git(g, ["for-each-ref", "--contains", "HEAD", "--count=1", "--format=%(refname)", "refs/heads", "refs/tags", "refs/remotes"])
         if refs.code != 0 || refs.text.is_empty() { r.risks.push("The current commit is not on any branch or tag") }
     } else {
         let head = git(g, ["rev-parse", "HEAD"])
@@ -256,7 +270,7 @@ priv fn inspect(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Can
     let agents = if cfg.mode == "repos" || cfg.backend == "kitty" { job.agents.clone() } else { agents_now(discover(cfg), path, job.agents) }
     occupants(cfg, path, agents, mut r)
     panes_in(cfg, path, agents, mut r)
-    r.mark = std.text.join([p.branch.clone(), std.text.join(records, "\x00"), std.text.join(r.risks, "\x00")], "\x01")
+    r.mark = std.text.join([p.branch.clone(), std.text.join(records, "\x00"), std.text.join(ignored, "\x00"), std.text.join(r.risks, "\x00")], "\x01")
     r
 }
 
@@ -266,7 +280,7 @@ priv fn remove(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Canc
     let fresh = inspect(cfg, job)
     if fresh.phase != "ready" { return fresh }
     let asked = job.confirmed
-    let moved = (asked.close && pane_ids(fresh.panes) != pane_ids(asked.panes)) || (asked.drop && (fresh.merged != asked.merged || fresh.tip != asked.tip))
+    let moved = (asked.close && pane_ids(fresh.panes) != pane_ids(asked.panes)) || (asked.drop && (fresh.tip != asked.tip || fresh.base.refname != asked.base.refname || fresh.base.tip != asked.base.tip))
     fresh.close = asked.close && !fresh.panes.is_empty()
     fresh.drop = asked.drop && !fresh.merged.is_empty()
     if moved || fresh.mark != asked.mark {

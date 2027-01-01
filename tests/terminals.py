@@ -308,6 +308,10 @@ def test_delete(env, home, repo):
     git("worktree", "lock", "--reason", "on a stick", locked)
     orphan = add("orphan", "--detach")
     git("commit", "-q", "--allow-empty", "-m", "orphan", cwd=orphan)
+    git("update-ref", "refs/worktree/kept", "HEAD", cwd=orphan)
+    unseen = add("unseen", "-bfeat/unseen")
+    git("update-index", "--assume-unchanged", "src/hello.blood", cwd=unseen)
+    (unseen / "src/hello.blood").write_text("edited")
     used = add("used", "-bfeat/used")
     (home / "bin/gemini").symlink_to(SHELL)
     guest = subprocess.Popen([home / "bin/gemini"], cwd=used, env=env, stdin=subprocess.PIPE)
@@ -317,6 +321,7 @@ def test_delete(env, home, repo):
             (spare, b"y", b"secret.local"),
             (dirty, b"D", b"notes.md"),
             (orphan, b"D", b"not on any branch"),
+            (unseen, b"D", b"told to skip will be lost: src/hello.blood"),
             (used, b"D", b"gemini is open here"),
         ):
             with terminal(env, BIN, "repos", "--all", "--ascii", "--root", path.parent) as t:
@@ -338,19 +343,19 @@ def test_delete(env, home, repo):
         for name in ("spare", "dirty", "used"):
             assert f"feat/{name}" in git("branch", "--list", f"feat/{name}")
 
-        # Work that appears while the dialog is open must be confirmed again.
-        with terminal(env, BIN, "repos", "--all", "--ascii") as t:
-            t.until(b"late")
-            delete_row(t, late)
-            t.until(b"y Delete")
-            (late / "surprise.md").write_text("new")
-            t.send(b"y")
-            t.until(b"Something changed")
-            assert (late / "surprise.md").exists()
-            t.send(b"n")
-            t.send(b"q")
-            t.finish()
-        assert (late / "surprise.md").exists()
+        # Files that appear while the dialog is open must be confirmed again.
+        for name in ("secret.local", "surprise.md"):
+            with terminal(env, BIN, "repos", "--all", "--ascii") as t:
+                t.until(b"late")
+                delete_row(t, late)
+                t.until(b"y Delete")
+                (late / name).write_text("new")
+                t.send(b"y")
+                t.until(b"Something changed")
+                t.send(b"n")
+                t.send(b"q")
+                t.finish()
+            assert (late / name).exists()
 
         # Ignored directories can hide a second worktree from git status.
         outer = add("outer", "-bfeat/outer")
@@ -525,7 +530,8 @@ def test_nested(env, repo):
         run(env, "git", "worktree", "add", "-qb", f"feat/{name}", path, cwd=repo)
         return path
 
-    clone, bare, module = add("clone"), add("bare"), add("module")
+    clone, bare, module, bytes_name = add("clone"), add("bare"), add("module"), add("bytes")
+    run(env, "git", "init", "-q", "--bare", os.fsencode(bytes_name) + b"/hidden/caf\xe9/store")
     run(env, "git", "init", "-q", clone / "hidden/deep/project")
     run(env, "git", "init", "-q", "--bare", bare / "hidden/store")
     commit_id = run(env, "git", "rev-parse", "HEAD", cwd=repo).strip()
@@ -534,6 +540,7 @@ def test_nested(env, repo):
         (clone, b"another repository: hidden/deep/project"),
         (bare, b"another repository: hidden/store"),
         (module, b"Contains submodules"),
+        (bytes_name, b"another repository: hidden/caf"),
     ):
         with terminal(env, BIN, "repos", "--all", "--ascii") as t:
             t.until(path.name.encode())
@@ -601,6 +608,15 @@ def test_races(env, home, mux):
         t.finish()
     assert not git("branch", "--list", "feat/moving")
 
+    path = add("base")
+    with delete(env, path, [b"b"], *repos) as t:
+        commit(env, repo, "four")
+        t.send(b"y")
+        t.until(b"Something changed")
+        t.send(b"nq")
+        t.finish()
+    assert path.exists() and git("branch", "--list", "feat/base")
+
     path = add("shared")
     git("worktree", "add", "-q", "--force", repo.parent / "second", "feat/shared")
     with delete(env, path, [b"b"], *repos) as t:
@@ -621,6 +637,45 @@ def test_races(env, home, mux):
             t.finish()
         assert git("branch", "--list", f"feat/{name}") and not path.exists()
         git("update-ref", "refs/heads/main", main)
+
+    path = add("alias")
+    git("branch", "target", "feat/alias")
+    script = f"{real} -C '{repo}' symbolic-ref refs/heads/feat/alias refs/heads/target"
+    with after_removal(env, home, script) as patched, delete(patched, path, [b"b"], *repos) as t:
+        t.send(b"y")
+        t.until(b"Branch feat/alias deleted")
+        t.send(b"q")
+        t.finish()
+    assert git("branch", "--list", "target") and not git("branch", "--list", "feat/alias")
+
+    # tmux lists the session with other windows first, so the dialog offers it.
+    path = add("borrowed")
+    inside = mux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "many", "-c", path)
+    mux("new-window", "-d", "-t", "many:", "-c", home)
+    mux("new-session", "-d", "-s", "single", "-c", home)
+    mux("link-window", "-d", "-s", "many:0", "-t", "single:7")
+    mux("kill-window", "-t", "single:0")
+    with delete(env, path, [b"p"], *repos) as t:
+        t.send(b"y")
+        t.until(b"Closed 0 of 1 pane")
+        t.send(b"q")
+        t.finish()
+    assert mux("list-panes", "-s", "-t", "single", "-F", "#{pane_id}") == inside
+    mux("kill-session", "-t", "single")
+    mux("kill-session", "-t", "many")
+
+    path = add("group")
+    mux("new-session", "-d", "-s", "only", "-c", home)
+    inside = mux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "only:", "-c", path)
+    mux("new-session", "-d", "-t", "only", "-s", "view")
+    with delete(env, path, [b"p"], *repos) as t:
+        t.send(b"y")
+        t.until(b"Closed 1 pane")
+        t.send(b"q")
+        t.finish()
+    assert inside not in mux("list-panes", "-a", "-F", "#{pane_id}").splitlines()
+    mux("kill-session", "-t", "view")
+    mux("kill-session", "-t", "only")
 
     path = add("panes")
     other = mux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "only", "-c", home)
@@ -654,8 +709,10 @@ def test_races(env, home, mux):
 
 
 def test_tools(env, home, repo, mux):
+    (home / "tool box").mkdir()
+    env = dict(env, PATH=f"{home}/tool box:{env['PATH']}")
     for name in ("lazygit", "note editor"):
-        tool = home / "bin" / name
+        tool = home / "tool box" / name
         tool.write_text(f'#!{SHELL}\nprintf "%s|" "$PWD" "$@" > "$HOME/called"\n')
         tool.chmod(0o700)
     called = home / "called"

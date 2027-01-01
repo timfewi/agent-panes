@@ -33,6 +33,8 @@ priv fn new_window(cfg: Config, dir: str, command: Vec<str>) -> Option<str>
     } else {
         let args: Vec<str> = ["new-window", "-P", "-F", "#{pane_id}", "-c", tmux_word(tmux_directory(dir))]
         if !cfg.session.is_empty() { args.push("-t"); args.push("${cfg.session}:") }
+        // tmux hands a single argument to a shell but runs several directly.
+        if command.len() == 1 { args.push("env") }
         for word in command { args.push(tmux_word(word)) }
         result = run("tmux", move args, 1200, 4096)
     }

@@ -1,7 +1,7 @@
 namespace panes
 
-// A dialog keeps its vital rows on every terminal size. Others are dropped
-// when the frame is too short.
+// A dialog keeps its vital rows on every terminal size where they fit. Others
+// are dropped when the frame is too short.
 priv struct DialogRow {
     text: str = "",
     color: str = "",
@@ -17,13 +17,24 @@ priv fn dialog_edge(cfg: Config, top: bool, border: str, size: u64) -> str {
     l.value
 }
 
+priv fn small_dialog(cfg: Config) -> bool { cfg.height < 16 || line(cfg).room < 40 }
+
+priv fn vital_rows(rows: Vec<DialogRow>) -> u64 {
+    let n = 0u64
+    for row in rows { if row.vital { n = n + 1 } }
+    n
+}
+
+priv fn dialog_fits(cfg: Config, rows: Vec<DialogRow>, height: u64) -> bool {
+    vital_rows(rows) + if small_dialog(cfg) { 0 } else { 2 } <= height
+}
+
 // Replace whole rows in the middle of the frame.
 priv fn draw_dialog(cfg: Config, rows: Vec<DialogRow>, border: str, mut out: Vec<str>) {
     let room = line(cfg).room
-    let small = cfg.height < 16 || room < 40
-    let vital = 0u64
-    for row in rows { if row.vital { vital = vital + 1 } }
-    let spare = if small || out.len() < vital + 4 { 0 } else { out.len() - vital - 4 }
+    let small = small_dialog(cfg)
+    let taken = vital_rows(rows) + if small { 0 } else { 4 }
+    let spare = if out.len() < taken { 0 } else { out.len() - taken }
     let box = Vec.new<str>()
     let size = std.num.min(room, 84)
     let edge = icon(cfg, "│", "|")

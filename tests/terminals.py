@@ -315,6 +315,14 @@ def test_delete(env, home, repo):
     used = add("used", "-bfeat/used")
     (home / "bin/gemini").symlink_to(SHELL)
     guest = subprocess.Popen([home / "bin/gemini"], cwd=used, env=env, stdin=subprocess.PIPE)
+    # Linux cuts long names, and Nix wrappers only keep the name as an argument.
+    cut, wrapped = add("cut", "-bfeat/cut"), add("wrapped", "-bfeat/wrapped")
+    (home / "bin/custom-office-agent").symlink_to(SHELL)
+    guests = [
+        subprocess.Popen([home / "bin/custom-office-agent"], cwd=cut, env=env, stdin=subprocess.PIPE),
+        subprocess.Popen(["claude", "-c", "read"], executable=SHELL, cwd=wrapped, env=env, stdin=subprocess.PIPE),
+    ]
+    env = dict(env, AGENT_PANES_AGENTS="custom-office-agent")
 
     try:
         for path, key, warning in (
@@ -323,6 +331,8 @@ def test_delete(env, home, repo):
             (orphan, b"D", b"not on any branch"),
             (unseen, b"D", b"told to skip will be lost: src/hello.blood"),
             (used, b"D", b"gemini is open here"),
+            (cut, b"D", b"custom-office-agent is open here"),
+            (wrapped, b"D", b"claude is open here"),
         ):
             with terminal(env, BIN, "repos", "--all", "--ascii", "--root", path.parent) as t:
                 t.until(path.name.encode())
@@ -394,8 +404,9 @@ def test_delete(env, home, repo):
             t.finish()
         assert not late.exists()
     finally:
-        guest.stdin.close()
-        guest.wait(timeout=3)
+        for process in (guest, *guests):
+            process.stdin.close()
+            process.wait(timeout=3)
     git("worktree", "unlock", locked)
     git("worktree", "remove", locked)
     print("ok  worktree deletion, warnings, recheck, lock and main checkout")
@@ -480,8 +491,13 @@ def test_create(env, home, repo, mux):
         t.until(b"Type a branch name")
         t.send(b"feat/linked\r")
         t.until(b"already exists")
-        assert windows() == before
-        t.send(b"\x15fix/login\t")
+        (home / "elsewhere").mkdir()
+        (repo.parent / ".worktrees").symlink_to(home / "elsewhere")
+        t.send(b"\x15fix/login\r")
+        t.until(b"leads outside the code root")
+        assert windows() == before and not list((home / "elsewhere").iterdir())
+        (repo.parent / ".worktrees").unlink()
+        t.send(b"\t")
         t.until(b"codex")
         t.send(b"\r")
         t.finish()
@@ -662,6 +678,28 @@ def test_races(env, home, mux):
             t.send(b"nq")
             t.finish()
     assert (path / "drafts/two.md").exists()
+
+    path = add("staged")
+    (path / "plan.md").write_text("first")
+    run(env, "git", "add", "plan.md", cwd=path)
+    (path / "plan.md").write_text("second")
+    blob = run(env, "git", "hash-object", "-w", "plan.md", cwd=path).strip()
+    with delete(env, path, [], *repos, key=b"D Delete anyway") as t:
+        run(env, "git", "update-index", "--cacheinfo", f"100755,{blob},plan.md", cwd=path)
+        t.send(b"D")
+        t.until(b"Something changed")
+        t.send(b"nq")
+        t.finish()
+
+    path = add("nicked")
+    git("symbolic-ref", "refs/heads/nick", "refs/heads/feat/nicked")
+    with delete(env, path, [b"b"], *repos) as t:
+        t.send(b"y")
+        t.until(b"is in use and was kept")
+        t.send(b"q")
+        t.finish()
+    assert git("rev-parse", "nick")
+    git("symbolic-ref", "-d", "refs/heads/nick")
 
     # A replacement makes an unrelated commit look like a parent of main.
     path = add("graft")

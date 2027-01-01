@@ -218,8 +218,12 @@ priv fn frame(cfg: Config, mut v: View, now: u64) -> Vec<str> {
     ink(mut foot, "$pos / ${v.indices.len()}    $note", if v.message.is_empty() { "32" } else { "33" })
     out.push(foot.value)
     out.push("")
-    if !v.removal.phase.is_empty() { draw_dialog(cfg, removal_rows(cfg, v.removal), if v.removal.risks.is_empty() { "36" } else { "31" }, mut out) }
-    else if !v.draft.phase.is_empty() { draw_dialog(cfg, draft_rows(cfg, v.draft), "36", mut out) }
+    if !v.removal.phase.is_empty() {
+        let rows = removal_rows(cfg, v.removal)
+        v.removal.cramped = v.removal.phase == "ready" && !dialog_fits(cfg, rows, out.len())
+        if v.removal.cramped { rows = [DialogRow { text: "Enlarge the terminal to see all warnings    n Cancel", color: "1;33", vital: true }] }
+        draw_dialog(cfg, rows, if v.removal.risks.is_empty() { "36" } else { "31" }, mut out)
+    } else if !v.draft.phase.is_empty() { draw_dialog(cfg, draft_rows(cfg, v.draft), "36", mut out) }
     out
 }
 

@@ -9,6 +9,8 @@ priv struct Removal {
     branch: str = "",
     risks: Vec<str> = [],
     notes: Vec<str> = [],
+    ignored: str = "",
+    cramped: bool = false,
     mark: str = "",
     dirty: bool = false,
     message: str = "",
@@ -58,6 +60,19 @@ priv fn ancestry(pid: u64) -> Vec<u64> needs { std.sys.Fs } {
 
 priv fn program_name(pid: u64) -> str needs { std.sys.Fs } { clean((std.sys.Fs.read_text("/proc/$pid/comm") ?? "").trim()) }
 
+// The kernel cuts process names after 15 bytes. Wrappers such as the ones of
+// Nix and interpreters hide the name that the user knows.
+priv fn agent_program(cfg: Config, pid: u64) -> str needs { std.sys.Fs } {
+    let name = std.text.lower(program_name(pid))
+    let words = (std.sys.Fs.read_text("/proc/$pid/cmdline") ?? "").split("\x00")
+    let first = std.text.lower(leaf(words[0]))
+    let script = if words.len() > 1 && matches(["node", "bun", "deno", "python", "python3"], first) { std.text.lower(leaf(words[1])) } else { "" }
+    for agent in cfg.names {
+        if agent == name || agent == first || agent == script || (name.len() == 15 && agent.starts_with(name)) { return agent.clone() }
+    }
+    ""
+}
+
 // Size and change time reveal that a file was written after the dialog listed it.
 priv fn stamp(path: str) -> str needs { std.sys.Fs } {
     let .Ok(info) = try std.sys.Fs.lstat(path) else { return "" }
@@ -86,14 +101,14 @@ priv fn occupants(cfg: Config, path: str, agents: Vec<Agent>, mut r: Removal) ne
         for id in ancestry(pid) { if known.contains(id) { related = true } }
         let name = program_name(pid)
         if name.is_empty() || name == "agent-panes" { continue }
-        let agent = cfg.names.contains(std.text.lower(name))
+        let agent = agent_program(cfg, pid)
         // An agent can run another one in the background. Only a direct child
         // with the same name belongs to its launcher.
         let caller = parent_process(pid)
-        if related && (!agent || known.contains(pid) || (known.contains(caller) && program_name(caller) == name)) { continue }
-        if agent {
+        if related && (agent.is_empty() || known.contains(pid) || (known.contains(caller) && agent_program(cfg, caller) == agent)) { continue }
+        if !agent.is_empty() {
             known.push(pid)
-            r.risks.push("$name is open here and may still be working")
+            r.risks.push("$agent is open here and may still be working")
         } else if !others.contains(name) { others.push(name) }
     }
     if !others.is_empty() { r.notes.push("Also open here: ${summarize(others, 4)}") }
@@ -148,11 +163,14 @@ priv fn close_panes(cfg: Config, panes: Vec<Agent>) -> str needs { std.sys.Proce
 
 // Git refuses to delete a branch that a worktree uses, even during a rebase
 // or a bisection. update-ref does not check that.
-priv fn in_use(common: str, branch: str) -> bool needs { std.sys.Fs } {
-    let group = child(common, "worktrees")
-    let dirs: Vec<str> = [common.clone()]
+priv fn in_use(g: Git, branch: str) -> bool needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs } {
+    let group = child(g.root, "worktrees")
+    let dirs: Vec<str> = [g.root.clone()]
     for entry in std.sys.Fs.list(group) ?? [] { dirs.push(child(group, entry.name)) }
     let name = "refs/heads/$branch"
+    // A checkout can also use the branch through another name for it.
+    let aliases = git(g, ["for-each-ref", "--format=%(symref)"])
+    if aliases.limited || aliases.code != 0 || aliases.text.lines().contains(name) { return true }
     for dir in dirs {
         if first_line(child(dir, "HEAD")) == "ref: $name" || first_line(child(dir, "BISECT_START")) == branch { return true }
         for state in ["rebase-merge", "rebase-apply"] { if first_line(child(child(dir, state), "head-name")) == name { return true } }
@@ -163,7 +181,7 @@ priv fn in_use(common: str, branch: str) -> bool needs { std.sys.Fs } {
 // The commits stay reachable through the base branch. Git deletes the branch
 // only if both still point to the commits that were compared.
 priv fn drop_branch(g: Git, r: Removal) -> str needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs } {
-    if in_use(g.root, r.branch) { return " Branch ${r.branch} is in use and was kept." }
+    if in_use(g, r.branch) { return " Branch ${r.branch} is in use and was kept." }
     let change = g.clone()
     change.input = "verify ${r.base.refname} ${r.base.tip}\ndelete refs/heads/${r.branch} ${r.tip}\n"
     if git(change, ["update-ref", "--no-deref", "--stdin"]).code != 0 { return " Branch ${r.branch} was kept because it or ${r.merged} has changed." }
@@ -263,6 +281,13 @@ priv fn inspect(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Can
     }
     r.dirty = !changed.is_empty()
     if r.dirty { r.risks.push("${plural(changed.len(), "uncommitted change", "uncommitted changes")} will be lost: ${summarize(changed, 3)}") }
+    // A staged version can change without any trace in the status or the file.
+    let lost = Set.new<str>()
+    for name in changed { let _ = lost.insert(name.clone()) }
+    for row in entries.text.split("\x00") {
+        let .Ok(entry) = try std.text.split_once(row, "\t") else { continue }
+        if lost.contains(entry.after) { records.push(row.clone()) }
+    }
     for name in unchecked { records.push("$name ${stamp(child(path, name))}") }
     if !unchecked.is_empty() { r.risks.push("Changes in files that Git was told to skip will be lost: ${summarize(unchecked, 3)}") }
     if p.branch.starts_with("detached ") {
@@ -283,7 +308,7 @@ priv fn inspect(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Can
         let state = if base.ahead > 0 { ", ${ahead(base)}" } else { "" }
         if r.merged.is_empty() { r.notes.push("Branch ${p.branch} and its commits are kept$state") }
     }
-    if !ignored.is_empty() { r.notes.push("Ignored files are deleted too: ${summarize(ignored, 3)}") }
+    if !ignored.is_empty() { r.ignored = "Ignored files are deleted too: ${summarize(ignored, 3)}" }
     // Kitty answers on the input thread, which has just read these states.
     let agents = if cfg.mode == "repos" || cfg.backend == "kitty" { job.agents.clone() } else { agents_now(discover(cfg), path, job.agents) }
     occupants(cfg, path, agents, mut r)
@@ -353,7 +378,8 @@ priv fn removal_key(mut v: View, key: str) -> str {
     let phase = v.removal.phase
     if phase == "removing" { return "" }
     if matches(["\x1b", "n", "q"], key) { v.removal = Removal {}; return "" }
-    if phase == "ready" && key == (if v.removal.risks.is_empty() { "y" } else { "D" }) {
+    // Nobody can confirm warnings that are not on screen.
+    if phase == "ready" && !v.removal.cramped && key == (if v.removal.risks.is_empty() { "y" } else { "D" }) {
         v.removal.phase = "removing"
         return "remove"
     }
@@ -373,9 +399,10 @@ priv fn removal_rows(cfg: Config, r: Removal) -> Vec<DialogRow> {
         DialogRow { text: short_path(r.path, cfg.home), color: "34" },
         DialogRow {},
     ]
-    for i in 0..r.risks.len() { rows.push(DialogRow { text: "! ${r.risks[i]}", color: "31", vital: i == 0 }) }
+    for text in r.risks { rows.push(DialogRow { text: "! $text", color: "31", vital: true }) }
+    if !r.ignored.is_empty() { rows.push(DialogRow { text: r.ignored.clone(), vital: true }) }
     for text in r.notes { rows.push(DialogRow { text: text.clone() }) }
-    if !r.message.is_empty() { rows.push(DialogRow { text: r.message.clone(), color: "33", vital: r.phase == "blocked" }) }
+    if !r.message.is_empty() { rows.push(DialogRow { text: r.message.clone(), color: "33", vital: true }) }
     if r.phase == "ready" && (!r.panes.is_empty() || !r.merged.is_empty()) {
         rows.push(DialogRow {})
         if !r.panes.is_empty() {
@@ -410,6 +437,20 @@ test "a worktree at risk needs the stronger key and only one confirmation" {
     v.removal = Removal { phase: "blocked", path: "/code/x" }
     assert keypress(mut v, "y", "workspace") == "" && keypress(mut v, "q", "workspace") == ""
     assert v.removal.phase.is_empty()
+}
+
+test "a deletion cannot be confirmed while warnings do not fit" {
+    let roster = Roster { rows: [Agent { cwd: "/code/x" }] }
+    for height in [5u64, 9, 20] {
+        let v = View { roster: roster.clone() }
+        refilter(mut v)
+        v.removal = Removal { phase: "ready", path: "/code/x", name: "x", ignored: "Ignored files are deleted too: .env",
+                              risks: ["one", "two", "three", "four"] }
+        let text = std.text.join(frame(Config { height, width: 90, color: false, ascii: true }, mut v, 0), "\n")
+        let whole = text.contains("! four") && text.contains(".env") && text.contains("D Delete anyway")
+        assert whole != v.removal.cramped && whole != text.contains("Enlarge the terminal") && whole == (height > 5)
+        assert (keypress(mut v, "D", "workspace") == "remove") == whole
+    }
 }
 
 test "panes and a merged branch are only touched after they were selected" {

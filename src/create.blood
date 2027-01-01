@@ -82,6 +82,13 @@ priv fn create(cfg: Config, draft: Draft) -> Draft needs { std.sys.Process, Canc
     let path = draft_path(cfg, d)
     if std.path.normalize(path) != path { d.message = "This name cannot be used"; return d }
     if std.sys.Fs.exists(path) ?? true { d.message = "${short_path(path, cfg.home)} already exists"; return d }
+    // An existing parent can be a link to a place outside the code root.
+    let base = parent(path)
+    loop {
+        if (try std.sys.Fs.lstat(base)).is_ok() || base == "/" { break }
+        base = parent(base)
+    }
+    if !below(std.sys.Fs.resolve(base) ?? "", cfg.root) { d.message = "${short_path(base, cfg.home)} leads outside the code root"; return d }
     let cmd = std.sys.command("git")
     cmd.env = .Some(cfg.user_env.clone())
     cmd.args = ["-C", d.root.clone(), "worktree", "add", "--no-track", "-b", d.branch.clone(), "--", path.clone(), d.bases[d.base].refname.clone()]

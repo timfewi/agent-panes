@@ -17,6 +17,8 @@ priv struct Removal {
     merged: str = "",
     tip: str = "",
     drop: bool = false,
+    base: Base = Base {},
+    ticket: u64 = 0,
 }
 
 priv struct Chore {
@@ -24,6 +26,7 @@ priv struct Chore {
     agents: Vec<Agent> = [],
     confirmed: Removal = Removal {},
     draft: Draft = Draft {},
+    ticket: u64 = 0,
 }
 
 priv fn blocked(path: str, message: str) -> Removal {
@@ -109,25 +112,74 @@ priv fn panes_in(cfg: Config, path: str, agents: Vec<Agent>, mut r: Removal)
     }
 }
 
+// tmux checks and closes in one step. Other panes of the session can have
+// closed since the dialog was confirmed.
+priv fn close_pane(t: Target) -> bool needs { std.sys.Process, Cancellation, std.sys.Clock } {
+    let spare = "#{&&:#{==:#{pane_pid},${t.pid}},#{||:#{!=:#{window_panes},1},#{!=:#{session_windows},1}}}"
+    let result = run("tmux", ["if-shell", "-F", "-t", t.id.clone(), spare, "kill-pane -t ${t.id}", "display-message -p kept"], 1200, 4096)
+    result.code == 0 && result.text.is_empty()
+}
+
 priv fn close_panes(cfg: Config, panes: Vec<Agent>) -> str needs { std.sys.Process, Cancellation, std.sys.Clock } {
     let closed = 0u64
     for a in panes {
         let t = a.target
-        let result = if cfg.backend == "kitty" { kitten(["@", "close-window", "--match", "id:${t.id} and pid:${t.pid}"], 4096) }
-                     else { run("tmux", ["kill-pane", "-t", t.id.clone()], 1200, 4096) }
-        if result.code == 0 { closed = closed + 1 }
+        let gone = if cfg.backend == "kitty" { kitten(["@", "close-window", "--match", "id:${t.id} and pid:${t.pid}"], 4096).code == 0 }
+                   else { close_pane(t) }
+        if gone { closed = closed + 1 }
     }
     if closed == panes.len() { " Closed ${plural(closed, "pane", "panes")}." }
     else { " Closed $closed of ${plural(panes.len(), "pane", "panes")}." }
 }
 
-// The commits stay reachable through the base branch. Keep the branch if it
-// has moved since the dialog was confirmed.
-priv fn drop_branch(g: Git, r: Removal) -> str needs { std.sys.Process, Cancellation, std.sys.Clock } {
-    let tip = git(g, ["rev-parse", "--verify", "--quiet", "refs/heads/${r.branch}"])
-    if tip.code != 0 || tip.text.trim() != r.tip { return " Branch ${r.branch} has changed and was kept." }
-    if git(g, ["branch", "-D", "--", r.branch.clone()]).code != 0 { return " Git could not delete branch ${r.branch}." }
+// Git refuses to delete a branch that a worktree uses, even during a rebase
+// or a bisection. update-ref does not check that.
+priv fn in_use(common: str, branch: str) -> bool needs { std.sys.Fs } {
+    let group = child(common, "worktrees")
+    let dirs: Vec<str> = [common.clone()]
+    for entry in std.sys.Fs.list(group) ?? [] { dirs.push(child(group, entry.name)) }
+    let name = "refs/heads/$branch"
+    for dir in dirs {
+        if first_line(child(dir, "HEAD")) == "ref: $name" || first_line(child(dir, "BISECT_START")) == branch { return true }
+        for state in ["rebase-merge", "rebase-apply"] { if first_line(child(child(dir, state), "head-name")) == name { return true } }
+    }
+    false
+}
+
+// The commits stay reachable through the base branch. Git deletes the branch
+// only if both still point to the commits that were compared.
+priv fn drop_branch(g: Git, r: Removal) -> str needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs } {
+    if in_use(g.root, r.branch) { return " Branch ${r.branch} is in use and was kept." }
+    let change = g.clone()
+    change.input = "verify ${r.base.refname} ${r.base.tip}\ndelete refs/heads/${r.branch} ${r.tip}\n"
+    if git(change, ["update-ref", "--stdin"]).code != 0 { return " Branch ${r.branch} was kept because it or ${r.merged} has changed." }
+    // A new branch with the same name would inherit the old settings.
+    let _ = git(g, ["config", "--remove-section", "branch.${r.branch}"])
     " Branch ${r.branch} deleted, was ${prefix(r.tip, 8)}."
+}
+
+// Git reports neither the contents of ignored directories nor repositories
+// inside them, but deletes both. Returns a reason to refuse, or nothing.
+priv fn nested(path: str) -> str needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs } {
+    let found = run("find", [path.clone(), "-ignore_readdir_race", "-mindepth", "2", "-name", ".git", "-print0", "-prune",
+                             "-o", "-name", "HEAD", "-print0"], 10000, 1048576)
+    for name in found.text.split("\x00") {
+        let dir = parent(name)
+        if dir == path || !below(dir, path) { continue }
+        // Without a .git entry, only the layout identifies a bare repository.
+        let bare = (std.sys.Fs.exists(child(dir, "objects")) ?? true) && (std.sys.Fs.exists(child(dir, "refs")) ?? true)
+        if leaf(name) == ".git" || (leaf(name) == "HEAD" && bare) { return "Contains another repository: ${clean(dir[path.len() + 1..])}" }
+    }
+    if found.limited || found.code != 0 { "Cannot search all directories for other repositories" } else { "" }
+}
+
+// The list can be a second old. Read the states again before relying on them.
+// An agent whose state is unknown counts as working.
+priv fn agents_now(roster: Roster, path: str, known: Vec<Agent>) -> Vec<Agent> {
+    if roster.notice.is_empty() { return agents_in(roster, path) }
+    let unsure = known.clone()
+    for i in 0..unsure.len() { unsure[i].state = "UNKNOWN" }
+    unsure
 }
 
 priv fn pane_ids(panes: Vec<Agent>) -> str {
@@ -137,7 +189,7 @@ priv fn pane_ids(panes: Vec<Agent>) -> str {
 }
 
 // Git itself deletes ignored files and detached commits without asking.
-priv fn inspect(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+priv fn inspect(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc } {
     let path = job.path
     let p = place(path)
     if path.is_empty() || (std.sys.Fs.resolve(path) ?? "") != path || p.root != path { return blocked(path, "This worktree no longer exists") }
@@ -148,12 +200,16 @@ priv fn inspect(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Can
         let reason = clean(first_line(lock))
         return blocked(path, if reason.is_empty() { "Locked. Run git worktree unlock first." } else { "Locked: $reason" })
     }
-    // Submodule repositories live in the private Git directory and can hold commits of their own.
-    if std.sys.Fs.exists(child(linked_git(path), "modules")) ?? true {
-        return blocked(path, "Contains submodules. Delete it with git worktree remove --force.")
-    }
     let g = Git { root: path.clone(), env: cfg.git_env.clone(), deadline: ms() + 5000 }
     if !prepare(mut g) { return blocked(path, "Cannot verify Git checkout") }
+    // Like Git without --force, also refuse submodules that were never checked out.
+    let index = g.clone()
+    index.limit = 33554432
+    let modes = git(index, ["ls-files", "--format=%(objectmode)"])
+    if modes.limited || modes.code != 0 { return blocked(path, "Cannot read the Git index") }
+    if modes.text.contains("160000") || (std.sys.Fs.exists(child(linked_git(path), "modules")) ?? true) {
+        return blocked(path, "Contains submodules. Delete it with git worktree remove --force.")
+    }
     let list = git(g, ["worktree", "list", "--porcelain", "-z"])
     if list.limited || list.code != 0 { return blocked(path, "Cannot list worktrees") }
     for row in list.text.split("\x00") {
@@ -162,6 +218,8 @@ priv fn inspect(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Can
             return blocked(path, "Contains another worktree: ${clean(other[path.len() + 1..])}")
         }
     }
+    let reason = nested(path)
+    if !reason.is_empty() { return blocked(path, reason) }
     let status = git(g, ["status", "--porcelain=v1", "--no-renames", "--ignore-submodules=dirty",
                          "--untracked-files=normal", "--ignored=traditional", "-z"])
     if status.limited || status.code != 0 { return blocked(path, "Cannot read Git status") }
@@ -180,29 +238,35 @@ priv fn inspect(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Can
         let refs = git(g, ["for-each-ref", "--contains", "HEAD", "--count=1", "--format=%(refname)"])
         if refs.code != 0 || refs.text.is_empty() { r.risks.push("The current commit is not on any branch or tag") }
     } else {
-        let base = find_base(g, p)
         let head = git(g, ["rev-parse", "HEAD"])
         if head.code == 0 { r.tip = head.text.trim() }
+        let base = find_base(g, p)
         // Never offer to delete the local copy of the main branch itself.
         let main = matches(["main", "master"], p.branch) || base.name == "origin/${p.branch}"
-        if !base.name.is_empty() && base.ahead == 0 && !r.tip.is_empty() && !main { r.merged = base.name.clone() }
+        if !base.name.is_empty() && !r.tip.is_empty() && !main
+            && git(g, ["merge-base", "--is-ancestor", r.tip.clone(), base.tip.clone()]).code == 0 {
+            r.merged = base.name.clone()
+            r.base = base.clone()
+        }
         let state = if base.ahead > 0 { ", ${ahead(base)}" } else { "" }
         if r.merged.is_empty() { r.notes.push("Branch ${p.branch} and its commits are kept$state") }
     }
     if !ignored.is_empty() { r.notes.push("Ignored files are deleted too: ${summarize(ignored, 3)}") }
-    occupants(cfg, path, job.agents, mut r)
-    panes_in(cfg, path, job.agents, mut r)
+    // Kitty answers on the input thread, which has just read these states.
+    let agents = if cfg.mode == "repos" || cfg.backend == "kitty" { job.agents.clone() } else { agents_now(discover(cfg), path, job.agents) }
+    occupants(cfg, path, agents, mut r)
+    panes_in(cfg, path, agents, mut r)
     r.mark = std.text.join([p.branch.clone(), std.text.join(records, "\x00"), std.text.join(r.risks, "\x00")], "\x01")
     r
 }
 
 // Inspect again right before deleting. Ask once more if the user would now
 // lose something the dialog did not show.
-priv fn remove(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+priv fn remove(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc } {
     let fresh = inspect(cfg, job)
     if fresh.phase != "ready" { return fresh }
     let asked = job.confirmed
-    let moved = (asked.close && pane_ids(fresh.panes) != pane_ids(asked.panes)) || (asked.drop && fresh.merged != asked.merged)
+    let moved = (asked.close && pane_ids(fresh.panes) != pane_ids(asked.panes)) || (asked.drop && (fresh.merged != asked.merged || fresh.tip != asked.tip))
     fresh.close = asked.close && !fresh.panes.is_empty()
     fresh.drop = asked.drop && !fresh.merged.is_empty()
     if moved || fresh.mark != asked.mark {
@@ -235,18 +299,20 @@ priv fn remove(cfg: Config, job: Chore) -> Removal needs { std.sys.Process, Canc
 }
 
 priv fn chore_worker(cfg: Config, jobs: std.sync.Channel<Chore>, results: std.sync.Channel<Removal>, drafts: std.sync.Channel<Draft>)
-    needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc } {
     loop {
         let .Ok(job) = try jobs.recv() else { break }
         if !job.draft.phase.is_empty() { let _ = drafts.try_send(create(cfg, job.draft)); continue }
         let confirmed = job.confirmed.phase == "removing"
-        let _ = results.try_send(if confirmed { remove(cfg, job) } else { inspect(cfg, job) })
+        let result = if confirmed { remove(cfg, job) } else { inspect(cfg, job) }
+        result.ticket = job.ticket
+        let _ = results.try_send(move result)
     }
 }
 
-priv fn agents_in(v: View, path: str) -> Vec<Agent> {
+priv fn agents_in(roster: Roster, path: str) -> Vec<Agent> {
     let found = Vec.new<Agent>()
-    for a in v.roster.rows { if !a.target.id.is_empty() && a.state != "SHELL" && below(a.cwd, path) { found.push(a.clone()) } }
+    for a in roster.rows { if !a.target.id.is_empty() && a.state != "SHELL" && below(a.cwd, path) { found.push(a.clone()) } }
     found
 }
 

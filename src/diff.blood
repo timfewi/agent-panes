@@ -31,37 +31,38 @@ priv fn span(s: str) -> Span {
     Span { start: number(pair.before), count: number(pair.after) }
 }
 
-// Git quotes paths with control characters, quotes or backslashes. Produce
-// the same text as clean() does for the unquoted path in a status record.
+// Git quotes paths with control characters, quotes or backslashes. Restore
+// the original path, as it appears in a status record.
 priv fn unquote(s: str) -> str {
-    if !s.starts_with("\"") || !s.ends_with("\"") || s.len() < 2 { return clean(s) }
+    if !s.starts_with("\"") || !s.ends_with("\"") || s.len() < 2 { return s.clone() }
     let out = ""
-    let skip = 0u64
     let escaped = false
+    let digits = 0u64
+    let code = 0u32
     for c in s[1..s.len() - 1].chars() {
-        if skip > 0 { skip = skip - 1; continue }
-        if escaped {
+        if digits > 0 {
+            code = code * 8 + c - 48
+            digits = digits - 1
+            if digits == 0 { std.text.push_scalar(mut out, code) }
+        } else if escaped {
             escaped = false
-            if c == 34 || c == 92 { std.text.push_scalar(mut out, c) }
-            else {
-                out.push(" ")
-                if c >= 48 && c <= 55 { skip = 2 }
-            }
+            if c >= 48 && c <= 51 { code = c - 48; digits = 2; continue }
+            std.text.push_scalar(mut out, match c { 97 => 7, 98 => 8, 102 => 12, 110 => 10, 114 => 13, 116 => 9, 118 => 11, _ => c })
         } else if c == 92 { escaped = true }
         else { std.text.push_scalar(mut out, c) }
     }
-    clean(out)
+    out
 }
 
 // Renames are disabled and prefixes are fixed, so both halves name one path.
 priv fn header_path(row: str) -> str {
-    if row.starts_with("diff --cc ") { return unquote(row[10..]) }
+    if row.starts_with("diff --cc ") { return unquote(row[10..].clone()) }
     let rest = row["diff --git ".len()..]
     let half = rest.len() / 2
-    if half == 0 || rest.byte(half) != 32 { return clean(rest) }
+    if half == 0 || rest.byte(half) != 32 { return rest.clone() }
     let right = rest[half + 1..]
     if right.starts_with("\"b/") { return unquote("\"${right[3..]}") }
-    clean(std.text.strip_prefix(right, "b/") ?? right.clone())
+    std.text.strip_prefix(right, "b/") ?? right.clone()
 }
 
 priv fn content(row: str, skip: u64) -> str {
@@ -176,7 +177,7 @@ priv fn mark_pair(mut rows: Vec<DiffRow>, left: u64, right: u64) {
 
 priv fn diff_cell(cfg: Config, row: DiffRow, mut l: Line) {
     if row.kind == .File {
-        ink(mut l, "${icon(cfg, "", "-")}  ${row.text}", "1;36")
+        ink(mut l, "${icon(cfg, "", "-")}  ${clean(row.text)}", "1;36")
         ink(mut l, "  ${row.label}", "35")
         if row.added > 0 { ink(mut l, "  +${row.added}", "32") }
         if row.removed > 0 { ink(mut l, "  -${row.removed}", "31") }
@@ -234,5 +235,6 @@ test "conflicts and quoted paths stay readable" {
     let _ = parse_diff("diff --cc a\nindex 1,2..0\n--- a/a\n+++ b/a\n@@@ -1,1 -1,1 +1,5 @@@\n++<<<<<<< HEAD\n +y\n  same\n* Unmerged path b\n", "edited", 100, mut rows)
     assert rows[0].label == "conflict" && rows[0].added == 2
     assert rows[1].kind == .Hunk && rows[2].text == "<<<<<<< HEAD" && rows[4].kind == .Same
-    assert header_path(r#"diff --git "a/we\"ird\033x" "b/we\"ird\033x""#) == clean("we\"ird\x1bx")
+    assert header_path(r#"diff --git "a/we\"ird\033x" "b/we\"ird\033x""#) == "we\"ird\x1bx"
+    assert header_path(r#"diff --git "a/a\tb\\" "b/a\tb\\""#) == "a\tb\\" && header_path("diff --git a/ä b b/ä b") == "ä b"
 }

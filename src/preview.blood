@@ -14,8 +14,8 @@ priv fn file_cell(cfg: Config, change: Change, size: u64, mut l: Line) {
     let stats = if change.stats == "—" { "" } else { change.stats.clone() }
     let tail = std.text.str_width(stats) + 2
     let room = if l.room > target + tail { l.room - target - tail } else { 0 }
-    let name = leaf(change.path)
-    let dir = parent(change.path)
+    let name = clean(leaf(change.path))
+    let dir = clean(parent(change.path))
     let width = std.text.str_width(name)
     if width + 4 >= room || dir.is_empty() { col(mut l, name, room, "") }
     else {
@@ -105,7 +105,7 @@ priv fn change_rows(cfg: Config, mut v: View, mut out: Vec<str>, limit: u64) {
         if side > 0 { ink(mut head, "$bar ", "90") }
         panel_title("DIFF", v.focus == "diff", mut head)
         if v.preview.view == "branch" { ink(mut head, "  against ${v.preview.base.name}", "35") }
-        let name = open_file(v).path
+        let name = clean(open_file(v).path)
         if !name.is_empty() && side == 0 { ink(mut head, "  $name", "1;36") }
         if total > 0 { ink(mut head, "  ${v.scroll + 1}-${std.num.min(total, v.scroll + v.page)}/$total", "34") }
     }

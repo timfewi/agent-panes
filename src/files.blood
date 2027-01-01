@@ -12,7 +12,7 @@ priv fn filter_files(mut v: View, path: str) {
     let needle = std.text.lower(v.file_search)
     for i in 0..v.preview.files.len() {
         let name = v.preview.files[i].path
-        if !needle.is_empty() && !std.text.lower(name).contains(needle) { continue }
+        if !needle.is_empty() && !std.text.lower(clean(name)).contains(needle) { continue }
         if !path.is_empty() && name == path { v.file_cursor = v.files.len() }
         v.files.push(i)
     }
@@ -36,6 +36,12 @@ priv fn update_preview(mut v: View, content: Preview) {
         v.scroll = 0
         v.reveal = ""
     }
+}
+
+// Everything besides the checkout that decides what a Git read returns.
+priv fn reading(v: View) -> str {
+    let file = if v.preview.cut { open_file(v).path } else { "" }
+    std.text.join([v.compare.clone(), v.reveal.clone(), file, if v.paused { "paused" } else { "" }], "\x00")
 }
 
 priv fn leave_files(mut v: View) {
@@ -199,6 +205,10 @@ test "new files are shown only after Enter" {
     assert v.focus == "diff" && v.reveal.is_empty() && shown_diff(v)[0].text.contains("Press Enter")
     let _ = keypress(mut v, "\r", "workspace")
     assert v.reveal == open_file(v).path
+    let before = reading(v)
+    let _ = keypress(mut v, "]", "workspace")
+    assert reading(v) == before
     let _ = keypress(mut v, "N", "workspace")
+    assert reading(v) != before
     assert v.reveal.is_empty()
 }

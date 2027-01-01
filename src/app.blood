@@ -68,6 +68,16 @@ priv fn execute(cfg: Config, a: Agent, file: str, action: str) -> str
     if !a.target.id.is_empty() && focus(cfg, identity(a)) { "" } else { "Target unavailable. Press Ctrl-R to refresh." }
 }
 
+// Kitty answers on the terminal that also delivers key presses, so only the
+// input thread may ask. Returns nothing once the terminal is gone.
+priv fn kitty_roster(cfg: Config, mut poller: std.sys.Poller, mut queued: std.bytes.Bytes) -> Option<Roster>
+    needs { std.sys.Process, Cancellation, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+    if !cfg.overlay { return .Some(discover(cfg)) }
+    let .Some(raw) = overlay_read("", mut poller, mut queued)? else { return .None }
+    let local = kitty_rows(raw, cfg) ?? Roster { notice: "Kitty window list unavailable" }
+    .Some(enrich(cfg, move local, false))
+}
+
 priv fn event_loop(settings: Config, move initial: Roster, fd: std.os.Fd, watch: std.sys.SignalWatcher,
                    scans: std.sync.Channel<Scan>, found: std.sync.Channel<Found>, rosters: std.sync.Channel<Roster>,
                    input: std.sync.Channel<Query>, replies: std.sync.Channel<Answer>,
@@ -91,6 +101,7 @@ priv fn event_loop(settings: Config, move initial: Roster, fd: std.os.Fd, watch:
     let queued = std.bytes.Bytes.new()
     let repos = cfg.mode == "repos" && !cfg.demo
     let generation = 0u64
+    let tickets = 0u64
     let scanning = false
     let refreshing = false
     let refresh = if repos { 0u64 } else { ms() + 1000 }
@@ -136,12 +147,10 @@ priv fn event_loop(settings: Config, move initial: Roster, fd: std.os.Fd, watch:
         }
         if now >= refresh && !refreshing {
             if !cfg.demo {
-                if cfg.overlay {
-                    let .Some(raw) = overlay_read("", mut poller, mut queued)? else { return }
-                    let local = kitty_rows(raw, cfg) ?? Roster { notice: "Kitty window list unavailable" }
-                    let _ = rosters.try_send(enrich(cfg, move local, false))
-                } else if cfg.backend == "kitty" { let _ = rosters.try_send(discover(cfg)) }
-                else { let _ = scans.try_send(Scan { generation, here: "" }) }
+                if cfg.backend == "kitty" {
+                    let .Some(windows) = kitty_roster(cfg, mut poller, mut queued)? else { return }
+                    let _ = rosters.try_send(move windows)
+                } else { let _ = scans.try_send(Scan { generation, here: "" }) }
                 refreshing = true
             }
             refresh = now + 1000
@@ -172,7 +181,7 @@ priv fn event_loop(settings: Config, move initial: Roster, fd: std.os.Fd, watch:
         loop {
             let .Ok(outcome) = outcomes.try_recv() else { break }
             // Ignore a check whose dialog was closed or replaced in the meantime.
-            if outcome.path != v.removal.path || !matches(["checking", "removing"], v.removal.phase) { continue }
+            if outcome.ticket != v.removal.ticket { continue }
             dirty = true
             if outcome.phase != "done" { v.removal = outcome.clone(); continue }
             v.removal = Removal {}
@@ -229,13 +238,10 @@ priv fn event_loop(settings: Config, move initial: Roster, fd: std.os.Fd, watch:
         for key in actions {
             let old = current(v)
             let hidden = v.hidden
-            let file = open_file(v).path
-            let reveal = v.reveal.clone()
-            let paused = v.paused
-            let compare = v.compare.clone()
+            let before = reading(v)
             let action = keypress(mut v, key, cfg.mode)
             if action == "quit" { return }
-            if action == "refresh" { refresh = 0; preview_at = 0 }
+            if action == "refresh" { v.serial = v.serial + 1; refresh = 0; preview_at = 0 }
             if matches(["jump", "lazygit", "edit"], action) {
                 v.message = execute(cfg, current(v), open_file(v).path, action)
                 if v.message.is_empty() { return }
@@ -248,20 +254,22 @@ priv fn event_loop(settings: Config, move initial: Roster, fd: std.os.Fd, watch:
                 if cfg.demo { v.draft = Draft {}; v.message = "Demo only" }
                 else { let _ = chores.try_send(Chore { path: "", draft: v.draft.clone() }) }
             }
-            if action == "delete" {
-                let root = old.place.root
-                if old.place.tree.is_empty() { v.message = "Only linked worktrees can be deleted" }
-                else if cfg.demo { v.removal = demo_removal(Chore { path: root.clone() }) }
-                else {
-                    v.removal = Removal { phase: "checking", path: root.clone(), name: old.place.tree.clone() }
-                    let _ = chores.try_send(Chore { path: root.clone(), agents: agents_in(v, root) })
-                }
-            }
-            if action == "remove" {
-                if cfg.demo { v.removal = Removal {}; v.message = "Demo only" }
-                else {
-                    let path = v.removal.path.clone()
-                    let _ = chores.try_send(Chore { path: path.clone(), agents: agents_in(v, path), confirmed: v.removal.clone() })
+            if matches(["delete", "remove"], action) {
+                let path = if action == "remove" { v.removal.path.clone() } else { old.place.root.clone() }
+                if action == "delete" && old.place.tree.is_empty() { v.message = "Only linked worktrees can be deleted" }
+                else if cfg.demo {
+                    v.removal = if action == "delete" { demo_removal(Chore { path }) } else { Removal {} }
+                    if action == "remove" { v.message = "Demo only" }
+                } else {
+                    let agents = agents_in(v.roster, path)
+                    if cfg.backend == "kitty" && !repos {
+                        let .Some(windows) = kitty_roster(cfg, mut poller, mut queued)? else { return }
+                        agents = agents_now(windows, path, agents)
+                    }
+                    if action == "delete" { v.removal = Removal { phase: "checking", path: path.clone(), name: old.place.tree.clone() } }
+                    tickets = tickets + 1
+                    v.removal.ticket = tickets
+                    let _ = chores.try_send(Chore { path, agents, ticket: tickets, confirmed: v.removal.clone() })
                 }
             }
             if change_selection(mut v, identity(old), old.cwd) { preview_at = 0; pending = false }
@@ -270,9 +278,8 @@ priv fn event_loop(settings: Config, move initial: Roster, fd: std.os.Fd, watch:
                 preview_at = 0
                 pending = false
             }
-            if (paused && !v.paused) || compare != v.compare { preview_at = 0 }
-            // A new file or a file beyond a truncated diff needs a separate read.
-            if reveal != v.reveal || (v.preview.cut && file != open_file(v).path) { preview_at = 0 }
+            // Answers to the previous question can already be queued.
+            if before != reading(v) { v.serial = v.serial + 1; preview_at = 0 }
             dirty = true
         }
     }

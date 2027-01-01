@@ -86,7 +86,7 @@ priv fn create(cfg: Config, draft: Draft) -> Draft needs { std.sys.Process, Canc
     cmd.env = .Some(cfg.user_env.clone())
     cmd.args = ["-C", d.root.clone(), "worktree", "add", "--no-track", "-b", d.branch.clone(), "--", path.clone(), d.bases[d.base].refname.clone()]
     cmd.timeout_ns = 600000000000
-    let result = capture(cmd, 524288, true, .MergeStdout)
+    let result = capture(cmd, 524288, true, .MergeStdout, "")
     if result.limited { d.message = "Git did not finish in time"; return d }
     if result.code != 0 { d.message = git_reason(result.text); return d }
     d.phase = "done"

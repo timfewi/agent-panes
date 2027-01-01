@@ -414,21 +414,22 @@ def wait_for(check, message):
 
 def test_branch(env, repo):
     path = repo.parent / "done"
+    name = "größe\tresult.txt"
     run(env, "git", "worktree", "add", "-qb", "feat/done", path, cwd=repo)
-    (path / "result.txt").write_text("finished work\n")
-    commit(env, path, "Finish the work", "result.txt")
+    (path / name).write_text("finished work\n")
+    commit(env, path, "Finish the work", name)
     commit(env, repo, "Move main forward")
     with terminal(env, BIN, "repos", "--all", "--ascii", "--root", path) as t:
         t.until(b"done")
         t.send(b"\x1b[B")
         screen = plain(t.until(b"finished work"))
         assert b"1 commit ahead of main" in screen and b"Finish the work" in screen, screen
-        assert b"against main" in screen and b"result.txt" in screen, screen
+        assert b"against main" in screen and "größe result.txt".encode() in screen, screen
         t.send(b"b")
         t.until(b"b Branch diff")
         t.send(b"b")
         t.until(b"finished work")
-        (path / "result.txt").write_text("finished work\nunsaved line\n")
+        (path / name).write_text("finished work\nunsaved line\n")
         t.send(b"b")
         t.until(b"unsaved line")
         t.send(b"b")
@@ -515,6 +516,143 @@ def test_last_pane(env, home, worktree, mux):
     print("ok  last pane of a session is never closed")
 
 
+def test_nested(env, repo):
+    """Repositories that git status does not mention must stop a deletion."""
+    (repo / ".git/info/exclude").write_text("hidden/\n")
+
+    def add(name):
+        path = repo.parent / name
+        run(env, "git", "worktree", "add", "-qb", f"feat/{name}", path, cwd=repo)
+        return path
+
+    clone, bare, module = add("clone"), add("bare"), add("module")
+    run(env, "git", "init", "-q", clone / "hidden/deep/project")
+    run(env, "git", "init", "-q", "--bare", bare / "hidden/store")
+    commit_id = run(env, "git", "rev-parse", "HEAD", cwd=repo).strip()
+    run(env, "git", "update-index", "--add", "--cacheinfo", f"160000,{commit_id},library", cwd=module)
+    for path, reason in (
+        (clone, b"another repository: hidden/deep/project"),
+        (bare, b"another repository: hidden/store"),
+        (module, b"Contains submodules"),
+    ):
+        with terminal(env, BIN, "repos", "--all", "--ascii") as t:
+            t.until(path.name.encode())
+            # The repository inside has a row of its own and a longer path.
+            t.send(b"/feat/" + path.name.encode())
+            t.until(b"1 / 1")
+            t.send(b"\td")
+            t.until(reason)
+            t.send(b"yD")
+            t.send(b"n")
+            t.send(b"q")
+            t.finish()
+        assert path.exists()
+    print("ok  foreign, bare and unused repositories inside a worktree")
+
+
+@contextlib.contextmanager
+def after_removal(env, home, script):
+    """Run a script as soon as Git has removed a worktree."""
+    folder = home / "wrapper"
+    folder.mkdir()
+    wrapper = folder / "git"
+    wrapper.write_text(
+        f'#!{SHELL}\n{shutil.which("git")} "$@" || exit\n'
+        f'case " $* " in *" worktree remove "*) {script} >/dev/null 2>&1 ;; esac\n')
+    wrapper.chmod(0o700)
+    yield dict(env, PATH=f"{folder}:{env['PATH']}")
+    shutil.rmtree(folder)
+
+
+def test_races(env, home, mux):
+    """The world can change between the dialog and the deletion."""
+    repo = home / "code/beta"
+    git = lambda *args: run(env, "git", *args, cwd=repo).strip()
+    run(env, "git", "init", "-q", "-b", "main", repo)
+    for message in ("one", "two", "three"):
+        commit(env, repo, message)
+    real = shutil.which("git")
+
+    def add(name):
+        path = repo.parent / name
+        git("worktree", "add", "-qb", f"feat/{name}", path, "main~2")
+        return path
+
+    def delete(env, path, options, *mode):
+        t = Terminal(env, BIN, *mode, "--ascii")
+        t.until(path.name.encode())
+        delete_row(t, path)
+        t.until(b"y Delete")
+        for key in options:
+            t.send(key)
+            t.until(b"[x] " + key)
+        return contextlib.closing(t)
+
+    repos = ("repos", "--all")
+    path = add("moving")
+    with delete(env, path, [b"b"], *repos) as t:
+        git("update-ref", "refs/heads/feat/moving", "main~1")
+        t.send(b"y")
+        t.until(b"Something changed")
+        assert path.exists()
+        t.send(b"y")
+        t.until(b"deleted, was " + git("rev-parse", "--short=8", "main~1").encode())
+        t.send(b"q")
+        t.finish()
+    assert not git("branch", "--list", "feat/moving")
+
+    path = add("shared")
+    git("worktree", "add", "-q", "--force", repo.parent / "second", "feat/shared")
+    with delete(env, path, [b"b"], *repos) as t:
+        t.send(b"y")
+        t.until(b"is in use and was kept")
+        t.send(b"q")
+        t.finish()
+    assert git("branch", "--list", "feat/shared") and not path.exists()
+
+    for name, ref in (("late-tip", "feat/late-tip"), ("late-base", "main")):
+        path = add(name)
+        main = git("rev-parse", "main")
+        script = f"{real} -C '{repo}' update-ref refs/heads/{ref} main~1"
+        with after_removal(env, home, script) as patched, delete(patched, path, [b"b"], *repos) as t:
+            t.send(b"y")
+            t.until(b"was kept because it or main has changed")
+            t.send(b"q")
+            t.finish()
+        assert git("branch", "--list", f"feat/{name}") and not path.exists()
+        git("update-ref", "refs/heads/main", main)
+
+    path = add("panes")
+    other = mux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "only", "-c", home)
+    inside = mux("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", other, "-c", path)
+    script = f"TMUX_TMPDIR='{home}' {shutil.which('tmux')} kill-pane -t {other}"
+    with after_removal(env, home, script) as patched, delete(patched, path, [b"p"], *repos) as t:
+        t.send(b"y")
+        t.until(b"Closed 0 of 1 pane")
+        t.send(b"q")
+        t.finish()
+    assert mux("list-panes", "-s", "-t", "only", "-F", "#{pane_id}") == inside
+    mux("kill-session", "-t", "only")
+
+    path = add("busy")
+    pane = mux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "test:", "-c", path, home / "bin/claude", "--noprofile", "--norc")
+    agent = wait_for(lambda: next((a for a in json.loads(run(env, BIN, "list", "--json")) if a["target"]["id"] == pane), None), "No agent")
+    session = home / f".claude/sessions/{agent['foreground_pid']}.json"
+    state = lambda status: session.write_text(json.dumps(dict(
+        pid=agent["foreground_pid"], status=status, statusUpdatedAt=int(time.time() * 1000))))
+    state("idle")
+    with delete(env, path, []) as t:
+        state("busy")
+        t.send(b"y")
+        assert b"claude is open here with status RUNNING" in plain(t.until(b"Something changed"))
+        t.send(b"nq")
+        t.finish()
+    assert path.exists()
+    session.unlink()
+    mux("kill-pane", "-t", pane)
+    print("ok  changes between the dialog and the deletion")
+
+
 def test_tools(env, home, repo, mux):
     for name in ("lazygit", "note editor"):
         tool = home / "bin" / name
@@ -528,14 +666,35 @@ def test_tools(env, home, repo, mux):
         t.until(b"Set VISUAL or EDITOR")
         t.send(b"q")
         t.finish()
+    with terminal(dict(env, VISUAL="missing-editor"), BIN, "--ascii") as t:
+        t.until(b"hello.blood")
+        t.send(b"e")
+        t.until(b"is not installed")
+        t.send(b"q")
+        t.finish()
     odd = repo / "odd $(touch INJECTED) name;"
     odd.write_text("new\n")
-    editor = dict(env, VISUAL="'note editor' --wait")
+    # Both names look the same on screen. Git ignores the second one.
+    twin, other = repo / "twin\tname", repo / "twin name"
+    twin.write_text("from the new file\n")
+    other.write_text("from the ignored file\n")
+    (repo / ".git/info/exclude").write_text("twin name\n")
+    with terminal(env, BIN, "--ascii") as t:
+        t.until(b"hello.blood")
+        t.send(b"\t/twin\r")
+        t.until(b"Press Enter to show its contents")
+        t.send(b"\r")
+        assert b"ignored file" not in plain(t.until(b"from the new file"))
+        t.send(b"q")
+        t.finish()
+    option = "--wait;$(touch${IFS}INJECTED)"
+    editor = dict(env, VISUAL=f"'note editor' {option}")
     for keys, arguments in (
         (b"l", []),
-        (b"e", ["--wait", str(repo)]),
-        (b"\t/hello\re", ["--wait", str(repo / "src/hello.blood")]),
-        (b"\t/odd\re", ["--wait", str(odd)]),
+        (b"e", [option, str(repo)]),
+        (b"\t/hello\re", [option, str(repo / "src/hello.blood")]),
+        (b"\t/odd\re", [option, str(odd)]),
+        (b"\t/twin\re", [option, str(twin)]),
     ):
         with terminal(editor, BIN, "--ascii") as t:
             t.until(b"hello.blood")
@@ -557,7 +716,8 @@ def test_tools(env, home, repo, mux):
     assert called.read_text() == f"{strange}|", called.read_text()
     shutil.rmtree(strange)
     assert not list(home.rglob("INJECTED"))
-    odd.unlink()
+    for path in (odd, twin, other):
+        path.unlink()
     print("ok  editor and lazygit from the agent view")
 
 
@@ -774,6 +934,8 @@ if __name__ == "__main__":
         test_branch(data[0], data[2])
         test_large_diff(data[0], data[2])
         test_delete(*data[:3])
+        test_nested(data[0], data[2])
     with fixture() as data, server(*data) as mux:
         env, home, _, worktree = data
+        test_races(env, home, mux)
         test_focus_identity(env, home, worktree, mux)

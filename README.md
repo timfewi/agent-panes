@@ -24,7 +24,7 @@ swap `--demo` for `workspace --backend tmux`.
 
 ## Install
 
-You need Git and either tmux or Kitty with its `kitten` CLI. Tests cover
+You need Git, GNU `find` and either tmux or Kitty with its `kitten` CLI. Tests cover
 Linux x86_64 with tmux 3.8 and Kitty 0.51.1. A Nerd Font provides the icons.
 Use `--ascii` or set `AGENT_PANES_ASCII=1` for plain markers. Set `NO_COLOR=1`
 to disable colors.
@@ -157,7 +157,7 @@ While searching, Tab leaves the search field and keeps the filter.
 | Esc or Left | Go back to the files, then to the list |
 
 Agents that wait for an answer are listed first. The editor comes from
-`VISUAL` or `EDITOR`.
+`VISUAL` or `EDITOR`. Quotes and options work there, shell syntax does not.
 
 On terminals with at least 100 columns the files appear beside the diff.
 Below that the list shows the files and Enter or `p` opens the diff.
@@ -201,12 +201,15 @@ checks the checkout first and lists what would be lost.
 - The state is checked again after you confirm. If something changed in the
   meantime, the dialog asks once more.
 - The main checkout, locked worktrees, worktrees with submodules and worktrees
-  that contain another worktree are refused.
+  that contain another repository or worktree are refused. This includes
+  repositories in ignored directories.
 - Press `p` to close the panes in this worktree as well. Without it they stay
   open in a directory that no longer exists. The last pane of a tmux session
   always stays open. On Kitty only windows with an agent can be closed.
 - Press `b` to delete the branch too. This is only offered if all its commits
-  are on the main branch. Squash merges are not recognized.
+  are on the main branch. Squash merges are not recognized. The branch stays
+  if it or the main branch moves before the deletion, or if another worktree
+  uses it.
 
 ## Commands and data
 

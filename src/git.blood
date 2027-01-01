@@ -1,5 +1,6 @@
 namespace panes
 
+// The path is the original one. Use clean() to put it on screen.
 priv struct Change {
     code: str = "",
     path: str = "",
@@ -43,6 +44,8 @@ priv struct Git {
     env: Vec<str>,
     settings: Vec<str> = [],
     errors: std.sys.Stream = .Null,
+    limit: u64 = 524288,
+    input: str = "",
 }
 
 priv fn git(g: Git, move args: Vec<str>) -> Capture needs { std.sys.Process, Cancellation, std.sys.Clock } {
@@ -53,13 +56,13 @@ priv fn git(g: Git, move args: Vec<str>) -> Capture needs { std.sys.Process, Can
     cmd.env = .Some(g.env.clone())
     cmd.stderr = .Null
     cmd.args = ["--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false",
-                "-c", "core.hooksPath=/dev/null", "-c", "color.ui=false", "-C", g.root.clone()]
+                "-c", "core.hooksPath=/dev/null", "-c", "color.ui=false", "-c", "core.quotePath=false", "-C", g.root.clone()]
     for setting in g.settings {
         cmd.args.push("-c")
         cmd.args.push(setting.clone())
     }
     for arg in move args { cmd.args.push(move arg) }
-    capture(cmd, 524288, true, g.errors)
+    capture(cmd, g.limit, true, g.errors, g.input)
 }
 
 // Git runs clean and process filters even for a status read. Disable those
@@ -111,7 +114,7 @@ priv fn file_list(raw: str, counts: Map<str, str>) -> Preview {
             if code.byte(1) != 32 { edited = edited + 1 }
         }
         let delta = counts.lookup(path) ?? "—"
-        p.files.push(Change { code, path: clean(path), stats: delta })
+        p.files.push(Change { code, path: path.clone(), stats: delta })
     }
     p.counts = "$staged/$edited/$fresh/$conflicts"
     p.summary = if p.files.is_empty() { "Clean working tree" } else {
@@ -164,6 +167,9 @@ priv fn add_patches(mut p: Preview, g: Git, path: str) needs { std.sys.Process, 
     if staged { add_patch(mut p, g, "staged", ["--cached"], path) }
 }
 
+// A replacement character can stand for other bytes and name a different file.
+priv fn exact(path: str) -> bool { !path.contains("�") }
+
 // Read a new file only after the user has opened it. A link is never followed.
 priv fn new_file(path: str) -> Vec<DiffRow> needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
@@ -193,7 +199,8 @@ priv fn open_change(mut p: Preview, g: Git, q: Query) needs { std.sys.Process, C
             else { add_patch(mut single, g, "committed", [p.range.clone()], q.file) }
             p.contents = single.diff.clone()
         } else if q.reveal {
-            p.contents = new_file(child(g.root, q.file)) ?? [DiffRow { kind: .Note, text: "Cannot read this file" }]
+            p.contents = if exact(q.file) { new_file(child(g.root, q.file)) ?? [DiffRow { kind: .Note, text: "Cannot read this file" }] }
+                         else { [DiffRow { kind: .Note, text: "The file name is not valid UTF-8" }] }
             if p.contents[0].kind == .File { p.contents[0].text = q.file.clone() }
         } else { return }
         p.opened = q.file.clone()
@@ -257,7 +264,7 @@ test "porcelain and numstat keep embedded separators and binary changes" {
     let deltas = stats("12\t4\tsrc/a\tb\x00-\t-\timage\x00")
     let p = file_list("## trunk\x00MM src/a\tb\x00?? new\x00UU conflict\x00 M image\x00", deltas)
     assert p.head == "trunk" && p.files.len() == 4
-    assert p.files[0].path == "src/a b" && p.files[0].stats == "+12 -4"
+    assert p.files[0].path == "src/a\tb" && p.files[0].stats == "+12 -4"
     assert p.files[3].stats == "binary"
     assert p.summary == "Files 4    1 staged    2 edited    1 new    1 conflicts"
 }

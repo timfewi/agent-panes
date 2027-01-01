@@ -24,15 +24,20 @@ priv struct Capture {
     limited: bool = false,
 }
 
-priv fn capture(cmd: std.sys.Command, limit: u64, grouped: bool, stderr: std.sys.Stream) -> Capture
+priv fn capture(cmd: std.sys.Command, limit: u64, grouped: bool, stderr: std.sys.Stream, input: str) -> Capture
     needs { std.sys.Process, std.sys.Clock, Cancellation } {
     if Cancellation.requested() { return Capture { limited: true } }
     let opts = std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Capture, stderr: stderr.clone(), own_group: grouped, reset_sigpipe: true,
+        stdin: if input.is_empty() { .Null } else { .Pipe }, stdout: .Capture, stderr: stderr.clone(), own_group: grouped, reset_sigpipe: true,
     }
     let deadline = std.sys.Clock.now() + cmd.timeout_ns
     let .Ok(child_process) = try std.sys.spawn_io(cmd, opts) else { return Capture {} }
     let pipe = move child_process
+    if !input.is_empty() {
+        // A command that stops reading early reports the reason in its exit code.
+        pipe.write_all(std.bytes.of_str(input).view_of()) ?? ()
+        pipe.close_stdin()
+    }
     let bytes = std.bytes.Bytes.new()
     loop {
         let now = std.sys.Clock.now()
@@ -62,5 +67,5 @@ priv fn run(program: str, move args: Vec<str>, timeout_ms: u64, limit: u64) -> C
     let cmd = std.sys.command(program)
     cmd.args = move args
     cmd.timeout_ns = timeout_ms * 1000000
-    capture(cmd, limit, true, .Null)
+    capture(cmd, limit, true, .Null, "")
 }

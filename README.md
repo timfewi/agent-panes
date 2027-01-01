@@ -230,7 +230,8 @@ agent-panes --help
 - The default agent names are `codex`, `claude`, `gemini`, `opencode`,
   `jcode`, `co`, `oc` and `aider`. Add executable names with
   `--agents worker,helper` or `AGENT_PANES_AGENTS`. Discovery uses the local
-  foreground process. An SSH client or nested multiplexer can hide it.
+  foreground process and follows programs that open a terminal of their own,
+  such as `devenv shell`. An SSH client or nested multiplexer can hide an agent.
 - Activity is best effort. The workspace consults local process metadata,
   Claude session status and event headers from the last 256 KiB of a
   uniquely identified open Codex rollout. Event text is never rendered.

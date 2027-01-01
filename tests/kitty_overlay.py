@@ -7,6 +7,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 
 from terminals import INTEGRATIONS, fixture, run
@@ -127,6 +128,18 @@ def overlay_test(env, home, repo, worktree):
         keys("q")
         wait_for(lambda: len(windows()) == 3)
         print("ok  Kitty worktree with an agent, deletion and closed tab")
+
+        relay = f"import pty; pty.spawn([{str(home / 'bin/codex')!r}, '--noprofile', '--norc'])"
+        inner = int(remote("launch", "--type=tab", "--cwd", worktree, sys.executable, "-c", relay))
+        wait_for(lambda: len(windows()) == 4)
+        overlay = launch("workspace", first)
+        wait_for(lambda: "3 total" in display())
+        keys("/")
+        text(f".{inner}")
+        wait_for(lambda: "1 / 1" in display() and "codex" in display())
+        keys("enter")
+        wait_for(lambda: len(windows()) == 4 and active_tab()["windows"][0]["id"] == inner)
+        print("ok  Kitty agent in an inner terminal")
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import select
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import termios
 import time
@@ -1086,6 +1087,47 @@ def test_bindings(env, mux, repo):
     print("ok  tmux shortcuts, jump, cycle and repository window")
 
 
+def test_inner_terminal(env, home, repo, mux):
+    # Like devenv, relay a shell that runs in a terminal of its own.
+    relay = "import pty; pty.spawn(['bash', '--noprofile', '--norc'])"
+    window = mux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", "test:", "-c", repo,
+                 home / "bin/codex", "--noprofile", "--norc")
+    first, second = (mux("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", window, "-c", repo,
+                         sys.executable, "-c", relay) for _ in range(2))
+
+    def agents():
+        rows = json.loads(run(env, BIN, "list", "--json"))
+        return {a["target"]["id"]: a for a in rows if a["target"]["window"] == window}
+
+    wait_for(lambda: all("$ " in mux("capture-pane", "-p", "-t", pane) + " " for pane in (first, second)), "No inner prompt")
+    assert len(agents()) == 1
+    mux("send-keys", "-t", first, "cd src && claude --noprofile --norc", "Enter")
+    mux("send-keys", "-t", second, "claude -c 'sleep 30; :' & touch started", "Enter")
+    wait_for(lambda: first in agents(), "Agent in the inner terminal not found")
+    wait_for((repo / "started").exists, "Background job did not start")
+    rows = agents()
+    assert len(rows) == 2 and second not in rows, rows
+    agent = rows[first]
+    assert agent["name"] == "claude" and agent["cwd"] == str(repo / "src"), agent
+    session = home / f".claude/sessions/{agent['foreground_pid']}.json"
+    session.write_text(json.dumps(dict(pid=agent["foreground_pid"], status="waiting")))
+    assert agents()[first]["state"] == "INPUT"
+    with terminal(env, "tmux", "attach-session", "-t", "test") as client:
+        client.until(b"claude")
+        client.send(b"\x02a")
+        client.until(b"AGENTS")
+        client.send(b"/" + first.encode())
+        client.until(b"1 / 1")
+        client.send(b"\r")
+        wait_for(lambda: mux("display-message", "-p", "-t", "test:", "#{pane_id}") == first, "No jump to the inner agent")
+        client.send(b"\x02d")
+        client.process.wait(timeout=3)
+    mux("send-keys", "-t", first, "exit", "Enter")
+    wait_for(lambda: first not in agents(), "Agent is still listed after it ended")
+    mux("kill-window", "-t", window)
+    print("ok  agents in an inner terminal beside other panes")
+
+
 def test_focus_identity(env, home, worktree, mux):
     with terminal(env, "tmux", "attach-session", "-t", "test") as client:
         client.until(b"claude")
@@ -1147,6 +1189,8 @@ if __name__ == "__main__":
         test_tools(env, home, repo, mux)
         test_cleanup(env, repo, *test_create(env, home, repo, mux), mux)
         test_last_pane(env, home, worktree, mux)
+    with fixture() as data, server(*data) as mux:
+        test_inner_terminal(*data[:3], mux)
     with fixture() as data:
         test_branch(data[0], data[2])
         test_large_diff(data[0], data[2])

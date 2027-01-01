@@ -4,6 +4,34 @@ priv fn is_agent(a: Agent, cfg: Config) -> bool {
     cfg.names.contains(std.text.lower(a.name))
 }
 
+// Programs such as devenv run a shell in a terminal of their own. The pane then
+// only reports the outer program, so follow the foreground jobs to the agent.
+priv fn find_nested(mut a: Agent, cfg: Config) needs { std.sys.Fs } {
+    let jobs: Vec<u64> = [foreground(a.target.pid)]
+    let i = 0u64
+    loop {
+        if i >= jobs.len() || i >= 64 { return }
+        let outer = stat_fields(jobs[i])
+        for pid in child_processes(jobs[i]) {
+            let inner = stat_fields(pid)
+            if stat_number(inner, 4) == stat_number(outer, 4) {
+                if stat_number(inner, 2) == stat_number(outer, 5) { jobs.push(pid) }
+                continue
+            }
+            let job = stat_number(inner, 5)
+            if job == 0 { continue }
+            let name = agent_program(cfg, job)
+            if !name.is_empty() {
+                a.name = move name
+                a.foreground_pid = job
+                return
+            }
+            jobs.push(job)
+        }
+        i = i + 1
+    }
+}
+
 // Codex animates Braille characters in its title while it works. The star in
 // Claude titles also appears when it is idle, so it says nothing.
 priv fn busy_title(title: str) -> bool {
@@ -93,6 +121,7 @@ priv fn enrich(cfg: Config, move local: Roster, screens: bool) -> Roster
         if browser && cfg.backend == "tmux" && !cfg.here.is_empty()
             && !result.here.target.session.is_empty() && result.here.target.session != a.target.session { continue }
         if cfg.mode == "window" && a.target.window != result.here.target.window { continue }
+        if !is_agent(a, cfg) { find_nested(mut a, cfg) }
         let known = is_agent(a, cfg)
         if !known && !browser { continue }
         if cfg.mode == "status" && !known { continue }

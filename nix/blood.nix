@@ -9,18 +9,18 @@ let
     {
       x86_64-linux = {
         arch = "x86_64";
-        hash = "sha256-SNhVlUCDERKuNdVpnbmQ7sUXZWbu6OOsKVBf005iweY=";
+        hash = "sha256-Y0cJpd89zqC2kirW1IxCbP6SmH8UV8ShPmeKtJFc8as=";
       };
       aarch64-linux = {
         arch = "arm64";
-        hash = "sha256-Xft1E8lRuAaqMsr2wr/t79B+UJVxY0Yk9fJwYq0hmHA=";
+        hash = "sha256-23VckSod5UFSuhy3vrzAz3JmNWQW308p5lDfO66Wo4c=";
       };
     }
     .${stdenv.hostPlatform.system};
 in
 stdenvNoCC.mkDerivation rec {
   pname = "blood";
-  version = "0.0.26";
+  version = "0.0.30";
   src = fetchurl {
     url = "https://github.com/anomalyco/blood/releases/download/v${version}/blood-${version}-linux-${release.arch}.tar.gz";
     inherit (release) hash;

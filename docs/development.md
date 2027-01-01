@@ -11,7 +11,7 @@ make bench
 nix flake check
 ```
 
-For development without Nix use Blood 0.0.26, Clang and GNU Make. The
+For development without Nix use Blood 0.0.30, Clang and GNU Make. The
 lockfile has no third-party Blood dependencies. The release executable is
 `build/agent-panes`. Use `make install DESTDIR="$PWD/build/stage" PREFIX=/usr`
 to inspect a staged install.

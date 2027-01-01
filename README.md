@@ -29,7 +29,7 @@ Linux x86_64 with tmux 3.8 and Kitty 0.51.1. A Nerd Font provides the icons.
 Use `--ascii` or set `AGENT_PANES_ASCII=1` for plain markers. Set `NO_COLOR=1`
 to disable colors.
 
-**From source** with Blood 0.0.26, Clang and GNU Make installed
+**From source** with Blood 0.0.30, Clang and GNU Make installed
 
 ```sh
 git clone https://github.com/timfewi/agent-panes.git

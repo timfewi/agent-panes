@@ -1,6 +1,6 @@
 Package {
     name: "panes",
-    toolchain: "0.0.26",
+    toolchain: "0.0.30",
     entry: "panes.main",
     ffi: Ffi {},
 }

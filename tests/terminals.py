@@ -312,6 +312,25 @@ def test_delete(env, home, repo):
     left = add("left", "--detach")
     git("commit", "-q", "--allow-empty", "-m", "left behind", cwd=left)
     git("checkout", "-q", "--detach", "main", cwd=left)
+    # Only the history still knows a conflict that was solved before an abort.
+    paused = add("paused", "-bfeat/paused")
+    for number in range(2):
+        (paused / "src/hello.blood").write_text(f"feature {number}")
+        git("commit", "-qam", f"feature {number}", cwd=paused)
+    clash = add("clash", "--detach")
+    (clash / "src/hello.blood").write_text("other")
+    git("commit", "-qam", "other", cwd=clash)
+    git("branch", "other", "HEAD", cwd=clash)
+    rebase = lambda *args: subprocess.run(
+        ["git", "-c", "core.editor=true", "-c", "user.name=T", "-c", "user.email=t@example.invalid", "rebase", *args],
+        cwd=paused, env=env, capture_output=True).returncode
+    assert rebase("other")
+    (paused / "src/hello.blood").write_text("solved by hand")
+    git("add", "-A", cwd=paused)
+    assert rebase("--continue") and not rebase("--abort")
+    gone = add("gone", "-bfeat/gone")
+    git("update-index", "--assume-unchanged", "src/hello.blood", cwd=gone)
+    (gone / "src/hello.blood").unlink()
     unseen = add("unseen", "-bfeat/unseen")
     git("update-index", "--assume-unchanged", "src/hello.blood", cwd=unseen)
     (unseen / "src/hello.blood").write_text("edited")
@@ -331,8 +350,10 @@ def test_delete(env, home, repo):
         for path, key, warning in (
             (spare, b"y", b"secret.local"),
             (dirty, b"D", b"notes.md"),
-            (orphan, b"D", b"not on any branch"),
-            (left, b"D", b"no branch or tag contains will be lost"),
+            (orphan, b"D", b"1 commit that is not on any branch"),
+            (left, b"D", b"1 commit that is not on any branch"),
+            (paused, b"D", b"not on any branch"),
+            (gone, b"D", b"told to skip will be lost: src/hello.blood"),
             (unseen, b"D", b"told to skip will be lost: src/hello.blood"),
             (used, b"D", b"gemini is open here"),
             (cut, b"D", b"custom-office-agent is open here"),
@@ -688,6 +709,18 @@ def test_races(env, home, mux):
         t.send(b"nq")
         t.finish()
 
+    # A second lost commit below the same detached one has to be confirmed too.
+    lost = repo.parent / "lost"
+    git("worktree", "add", "-q", "--detach", lost)
+    commit(env, lost, "first")
+    with delete(env, lost, [], *repos, key=b"D Delete anyway") as t:
+        commit(env, lost, "second")
+        run(env, "git", "reset", "-q", "--hard", "HEAD~1", cwd=lost)
+        t.send(b"D")
+        t.until(b"Something changed")
+        t.send(b"nq")
+        t.finish()
+
     for name in ("two.md", "one.md"):
         with delete(env, path, [], *repos, key=b"D Delete anyway") as t:
             (path / "drafts" / name).write_text("more")
@@ -811,14 +844,14 @@ def test_races(env, home, mux):
     state = lambda status: session.write_text(json.dumps(dict(
         pid=agent["foreground_pid"], status=status, statusUpdatedAt=int(time.time() * 1000))))
     state("idle")
-    # A helper with the same name belongs to the agent, another agent does not.
-    for helper, key in (("claude", b"y Delete"), ("codex", b"codex is open here and may still be working")):
+    # An idle agent says nothing about the agents that it has started.
+    for helper in ("claude", "codex"):
         mux("send-keys", "-t", pane, f"{helper} -c 'sleep 60; :' &", "Enter")
         parent = f"PPid:\t{agent['foreground_pid']}\n"
         children = lambda: [p.parent.name for p in Path("/proc").glob("[0-9]*/status")
                             if (text := read(p)).startswith(f"Name:\t{helper}\n") and parent in text]
         child, = wait_for(children, helper)
-        with delete(env, path, [], key=key) as t:
+        with delete(env, path, [], key=f"{helper} is open here and may still be working".encode()) as t:
             t.send(b"nq")
             t.finish()
         os.kill(int(child), signal.SIGKILL)

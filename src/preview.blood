@@ -220,8 +220,8 @@ priv fn frame(cfg: Config, mut v: View, now: u64) -> Vec<str> {
     out.push("")
     if !v.removal.phase.is_empty() {
         let rows = fold_rows(cfg, removal_rows(cfg, v.removal))
-        v.removal.cramped = v.removal.phase == "ready" && !dialog_fits(cfg, rows, out.len())
-        if v.removal.cramped { rows = [DialogRow { text: "Enlarge the terminal to see all warnings    n Cancel", color: "1;33", vital: true }] }
+        v.removal.shown = dialog_fits(cfg, rows, out.len())
+        if v.removal.phase == "ready" && !v.removal.shown { rows = [DialogRow { text: "Enlarge the terminal to see all warnings    n Cancel", color: "1;33", vital: true }] }
         draw_dialog(cfg, rows, if v.removal.risks.is_empty() { "36" } else { "31" }, mut out)
     } else if !v.draft.phase.is_empty() { draw_dialog(cfg, draft_rows(cfg, v.draft), "36", mut out) }
     out

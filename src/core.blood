@@ -28,6 +28,13 @@ priv fn leaf(path: str) -> str { std.path.file_name(path) ?? "" }
 priv fn parent(path: str) -> str { std.path.parent(path) ?? "" }
 priv fn child(dir: str, name: str) -> str { std.path.join(dir, name) }
 
+// Interpreters hide the name of the script that the user started.
+priv fn command_name(program: str, argument: str) -> str {
+    let script = leaf(argument)
+    if !matches(["node", "nodejs", "bun", "deno", "python3", "python"], leaf(program)) || script.is_empty() || script.starts_with("-") { return leaf(program) }
+    std.text.strip_suffix(script, ".js") ?? script
+}
+
 priv fn below(path: str, root: str) -> bool {
     root.starts_with("/") && (path == root || (root == "/" && path.starts_with("/")) || path.starts_with("$root/"))
 }

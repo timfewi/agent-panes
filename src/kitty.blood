@@ -4,14 +4,9 @@ namespace panes
 // Avoid carrying arguments or environment values into a row or diagnostics.
 priv fn kitty_command(p: std.json.Cursor) -> str fails { std.json.Bad } {
     let cmd = p.field("cmdline")?
-    let exe = leaf(cmd.index(0)?.as_str()?)
-    if matches(["node", "nodejs", "bun", "python3", "python"], exe) {
-        let script = leaf(cmd.index(1)?.as_str()?)
-        if !script.is_empty() && !script.starts_with("-") {
-            return std.text.strip_suffix(script, ".js") ?? script.clone()
-        }
-    }
-    exe
+    let program = cmd.index(0)?.as_str()?
+    let .Ok(argument) = try cmd.index(1) else { return leaf(program) }
+    command_name(program, argument.as_str()?)
 }
 
 priv fn kitty_row(w: std.json.Cursor, os_id: u64, tab: u64, cfg: Config) -> Agent fails { std.json.Bad } {

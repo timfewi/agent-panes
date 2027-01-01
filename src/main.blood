@@ -1,6 +1,6 @@
 namespace panes
 
-priv const HELP: str = r#"agent-panes 0.2.0   Agent workspaces for tmux and Kitty
+priv const HELP: str = r#"agent-panes 0.2.1   Agent workspaces for tmux and Kitty
 
 Usage   agent-panes [workspace|open|repos|list|next|status] [options]
 
@@ -115,7 +115,7 @@ priv fn start() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Ra
     let message = parse(mut cfg, std.os.args())
     if !message.is_empty() { return report(message) }
     if cfg.mode == "help" { std.sys.Stdio.write_out(HELP)?; return 0 }
-    if cfg.mode == "version" { std.sys.Stdio.write_out("agent-panes 0.2.0\n")?; return 0 }
+    if cfg.mode == "version" { std.sys.Stdio.write_out("agent-panes 0.2.1\n")?; return 0 }
     if cfg.here.is_empty() {
         cfg.here = if cfg.backend == "kitty" { env("KITTY_WINDOW_ID") } else { env("TMUX_PANE") }
     }
